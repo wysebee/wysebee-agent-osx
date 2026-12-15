@@ -147,6 +147,28 @@ async fn a_token_is_kept_in_the_keychain_only_and_never_shown() {
     agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap();
     assert!(agent.status().tokens_left.is_empty());
     assert_eq!(bench.vault.names(), vec!["https://acme.atlassian.net".to_string()]);
+    // Settings that cannot be saved: the token is not kept with nothing to find it by — it is
+    // taken back out of the Keychain, and Add says so.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = bench.state_dir();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let why = agent.add_token("https://wiki.example", "bearer", "", TOKEN).unwrap_err();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(why.starts_with("Wysebee Agent could not save its settings"), "{why}");
+    assert_eq!(bench.vault.names(), vec!["https://acme.atlassian.net".to_string()]);
+    assert!(agent.status().tokens.iter().all(|t| t.base_url != "https://wiki.example"));
+    // And when the Keychain will not give it back either, it is left over (in memory at
+    // least), unused, and tried again.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    bench.vault.fail_deletes(true);
+    assert!(agent.add_token("https://wiki.example", "bearer", "", TOKEN).is_err());
+    bench.vault.fail_deletes(false);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(agent.status().tokens_left, vec!["https://wiki.example"]);
+    agent.remove_token("https://acme.atlassian.net").unwrap();
+    agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap();
+    assert!(agent.status().tokens_left.is_empty());
+    assert_eq!(bench.vault.names(), vec!["https://acme.atlassian.net".to_string()]);
     // Unpaired, the vault is closed: a token cannot be added, even one in a call on its way.
     agent.unpair().await;
     assert_eq!(agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap_err(), "This Mac is not paired.");

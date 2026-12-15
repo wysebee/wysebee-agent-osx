@@ -551,6 +551,12 @@ impl Agent {
     /// The pairing is over here: the link, the programs, their approvals and the secret
     /// go, and whatever runs is stopped.
     fn forget(&self, note: Option<&str>) {
+        // What runs is stopped first: a call holding a token must not send it while the
+        // Keychain below waits on the person.
+        for (_, running) in self.0.rt.lock().unwrap().running.drain() {
+            running.abort();
+        }
+        self.0.jobs.stop_all();
         // The tokens go with the pairing (a new pairing is a new agent); one the Keychain keeps
         // is remembered as left over, and tried again.
         let lock = self.0.vaulting.lock().unwrap();
@@ -565,7 +571,6 @@ impl Agent {
         });
         self.retry_leftovers(&lock);
         drop(lock);
-        self.0.jobs.stop_all();
         // The skills' copies go with the pairing, the person's own files in them too.
         for dir in [self.skills_dir(), self.cache_dir()] {
             if let Err(e) = std::fs::remove_dir_all(&dir) {
@@ -583,9 +588,6 @@ impl Agent {
         rt.note = note.map(str::to_string);
         rt.seen_waiting.clear();
         rt.download_errors.clear();
-        for (_, running) in rt.running.drain() {
-            running.abort();
-        }
     }
 
     /// Start pairing as a new agent called `typed`: make the secret, ask the cloud for a
@@ -1073,13 +1075,25 @@ impl Agent {
         }
         self.0.opts.vault.set(&base_url, token)?;
         let entry = vault::Entry { base_url: base_url.clone(), auth, user };
-        self.0.store.update(|s| {
+        let saved = self.0.store.try_update(|s| {
             s.vault_leftovers.retain(|u| *u != entry.base_url);
             match s.vault.iter_mut().find(|e| e.base_url == entry.base_url) {
                 Some(e) => *e = entry,
                 None => s.vault.push(entry),
             }
         });
+        if let Err(why) = saved {
+            // Not kept where a sign-out would find it: taken back out of the Keychain (an entry
+            // it replaced goes too: its token was overwritten), or else left over.
+            let kept = self.0.opts.vault.delete(&base_url).is_err();
+            self.0.store.update(|s| {
+                s.vault.retain(|e| e.base_url != base_url);
+                if kept && !s.vault_leftovers.contains(&base_url) {
+                    s.vault_leftovers.push(base_url.clone());
+                }
+            });
+            return Err(why);
+        }
         drop(lock);
         tracing::info!("token_added");
         Ok(base_url)
@@ -1610,11 +1624,17 @@ impl Agent {
         }
         let req = vault::request(args)?;
         let missing = || format!("There is no API token for {} on this Mac. The person can add it in Wysebee Agent, on this Mac (API tokens).", req.entry);
-        let entry = state.vault.iter().find(|e| e.base_url == req.entry).ok_or_else(missing)?.clone();
         // Off the async workers: a locked Keychain may wait on the person, which no abort
-        // interrupts, and the link's loop (polling, Pause) must go on meanwhile.
-        let (vault, name) = (self.0.opts.vault.clone(), entry.base_url.clone());
-        let token = tokio::task::spawn_blocking(move || vault.get(&name)).await.unwrap_or_else(|e| Err(e.to_string()))?.ok_or_else(missing)?;
+        // interrupts, and the link's loop (polling, Pause) must go on meanwhile. The entry and
+        // its token are read together, under the vault's lock: a token replaced meanwhile is
+        // not sent with the old one's user and kind.
+        let (me, name) = (self.clone(), req.entry.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            let _held = me.0.vaulting.lock().unwrap();
+            let entry = me.0.store.get().vault.into_iter().find(|e| e.base_url == name);
+            entry.map(|e| me.0.opts.vault.get(&e.base_url).map(|t| t.map(|t| (e, t)))).transpose().map(Option::flatten)
+        });
+        let (entry, token) = read.await.unwrap_or_else(|e| Err(e.to_string()))?.ok_or_else(missing)?;
         let url = vault::target(&req)?;
         tracing::info!("rest_get");
         vault::get(&self.0.rest, url, &entry, &token, &self.0.opts.version, self.0.opts.timing.time_limit).await

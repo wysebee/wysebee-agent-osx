@@ -85,6 +85,7 @@ pub trait VaultSecrets: Send + Sync {
 pub struct MemoryVault {
     tokens: Mutex<std::collections::BTreeMap<String, String>>,
     failing: Mutex<Option<String>>,
+    deletes_fail: Mutex<bool>,
 }
 
 impl MemoryVault {
@@ -95,6 +96,11 @@ impl MemoryVault {
     /// Make every later call fail with `error`, or work again with None.
     pub fn fail_with(&self, error: Option<&str>) {
         *self.failing.lock().unwrap() = error.map(str::to_string);
+    }
+
+    /// Make only deleting fail (a Keychain that adds but will not let go), or not.
+    pub fn fail_deletes(&self, fail: bool) {
+        *self.deletes_fail.lock().unwrap() = fail;
     }
 
     /// The names kept, whatever `fail_with` says.
@@ -124,6 +130,9 @@ impl VaultSecrets for MemoryVault {
 
     fn delete(&self, name: &str) -> Result<(), String> {
         self.usable()?;
+        if *self.deletes_fail.lock().unwrap() {
+            return Err("will not let go".into());
+        }
         self.tokens.lock().unwrap().remove(name);
         Ok(())
     }

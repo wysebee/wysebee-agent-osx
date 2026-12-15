@@ -373,6 +373,22 @@ impl Store {
         self.state.lock().unwrap().clone()
     }
 
+    /// As [`Store::update`], but a write that fails undoes the change and says why: for a
+    /// change that must outlive this launch (a token's entry, without which nothing would
+    /// delete the token).
+    pub fn try_update<T>(&self, change: impl FnOnce(&mut State) -> T) -> Result<T, String> {
+        let mut state = self.state.lock().unwrap();
+        let before = state.clone();
+        let out = change(&mut state);
+        if *state != before {
+            if let Err(e) = write(&self.path, &state) {
+                *state = before;
+                return Err(format!("Wysebee Agent could not save its settings: {e}"));
+            }
+        }
+        Ok(out)
+    }
+
     /// Change the state and, when that changed anything, write it. A write that fails is
     /// logged; the change stands for this launch.
     pub fn update<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
