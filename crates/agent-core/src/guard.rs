@@ -87,7 +87,7 @@ pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<Strin
                     None if word == "~" => home.to_path_buf(),
                     None => base.join(word),
                 };
-                match resolved(&path, 0) {
+                match resolved(&path) {
                     Some(p) if !inside(&lower(&p)) => folders.extend(Some(p).filter(|p| p.is_dir())),
                     _ => return Some(FENCED.into()),
                 }
@@ -108,17 +108,20 @@ const PATH_MAX: usize = 1024;
 /// How many folders [`reaches`] reads later relative paths from, home included.
 const MAX_BASES: usize = 64;
 
-/// How many links one path may go through.
+/// How many links one path may go through, in all (macOS' own `MAXSYMLINKS`).
 const MAX_LINKS: usize = 40;
 
 /// `path` as the system reads it, part by part: each link followed as it is met — one to what
 /// is not there too (a program writing there would create its target) — so each `..` is taken
 /// from where the links before it lead. None when the links cannot be followed (a loop, too
 /// many, one that cannot be read).
-pub(crate) fn resolved(path: &Path, links: usize) -> Option<PathBuf> {
-    if links > MAX_LINKS {
-        return None;
-    }
+pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
+    following(path, &mut MAX_LINKS.clone())
+}
+
+/// [`resolved`], with `budget` links left to follow: one budget for the whole path, its links'
+/// targets and theirs, so a chain that doubles at each link (`b -> a/../a`) ends soon.
+fn following(path: &Path, budget: &mut usize) -> Option<PathBuf> {
     let mut cur = PathBuf::new();
     for c in path.components() {
         // (A `.` inside a path is dropped by `components` already.)
@@ -128,9 +131,10 @@ pub(crate) fn resolved(path: &Path, links: usize) -> Option<PathBuf> {
         }
         cur.push(c);
         if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            *budget = budget.checked_sub(1)?;
             let target = std::fs::read_link(&cur).ok()?;
             let from = cur.parent().map(Path::to_path_buf).unwrap_or_default();
-            cur = resolved(&from.join(target), links + 1)?;
+            cur = following(&from.join(target), budget)?;
         }
     }
     Some(cur)
@@ -295,7 +299,18 @@ mod tests {
         for ok in [vec![], vec!["-la", "Library"], vec!["~"], vec!["docs/report.txt"], vec!["Library/KeychainsBackup"], vec!["--name="], vec!["/tmp/x"], vec!["-o", "out.txt"], vec!["file:///tmp/x"], vec!["file:/tmp/x"], vec!["~/docs/x"], vec!["-"], vec!["-d@body.json"], vec!["@"]] {
             assert_eq!(says(&ok), None, "{ok:?}");
         }
-        assert_eq!(resolved(Path::new("relative/../x"), 0), Some(PathBuf::from("x")), "a path with no root");
+        assert_eq!(resolved(Path::new("relative/../x")), Some(PathBuf::from("x")), "a path with no root");
+        // Links that double at each step: one budget for all of them, so it ends at once.
+        std::fs::create_dir_all(home.join("chain/real")).unwrap();
+        std::os::unix::fs::symlink(home.join("chain/real"), home.join("chain/l0")).unwrap();
+        for i in 1..30 {
+            std::os::unix::fs::symlink(format!("l{}/../l{}", i - 1, i - 1), home.join(format!("chain/l{i}"))).unwrap();
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(resolved(&home.join("chain/l29/x")), None);
+        assert!(says(&["chain/l29/x"]).is_some(), "refused when it cannot be followed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(resolved(&home.join("chain/l3/x")), Some(home.join("chain/real/x")), "a short one is followed");
     }
 
     #[test]

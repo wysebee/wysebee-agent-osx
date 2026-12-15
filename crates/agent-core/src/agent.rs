@@ -324,6 +324,9 @@ struct Runtime {
     taken: Option<TakenStatus>,
     signing_in: bool,
     code_only: bool,
+    /// The pairing is being forgotten: a call handed out meanwhile is not started (it would
+    /// outlive the sign-out, which stopped those running before).
+    closing: bool,
 }
 
 type Hook = Arc<dyn Fn() + Send + Sync>;
@@ -402,7 +405,7 @@ impl Agent {
             opts,
             store,
             client: Client::new(),
-            rt: Mutex::new(Runtime { secret: None, connected: false, refused: None, note: None, running: HashMap::new(), seen_waiting, storing: false, again: false, download_errors: HashMap::new(), offer: None, taken: None, signing_in: false, code_only: false }),
+            rt: Mutex::new(Runtime { secret: None, connected: false, refused: None, note: None, running: HashMap::new(), seen_waiting, storing: false, again: false, download_errors: HashMap::new(), offer: None, taken: None, signing_in: false, code_only: false, closing: false }),
             kick: Notify::new(),
             pairing: tokio::sync::Mutex::new(()),
             skilling: tokio::sync::Mutex::new(()),
@@ -551,10 +554,14 @@ impl Agent {
     /// The pairing is over here: the link, the programs, their approvals and the secret
     /// go, and whatever runs is stopped.
     fn forget(&self, note: Option<&str>) {
-        // What runs is stopped first: a call holding a token must not send it while the
-        // Keychain below waits on the person.
-        for (_, running) in self.0.rt.lock().unwrap().running.drain() {
-            running.abort();
+        // What runs is stopped first, and nothing new starts until this is done: a call holding
+        // a token must not send it while the Keychain below waits on the person.
+        {
+            let mut rt = self.0.rt.lock().unwrap();
+            rt.closing = true;
+            for (_, running) in rt.running.drain() {
+                running.abort();
+            }
         }
         self.0.jobs.stop_all();
         // The tokens go with the pairing (a new pairing is a new agent); one the Keychain keeps
@@ -588,6 +595,7 @@ impl Agent {
         rt.note = note.map(str::to_string);
         rt.seen_waiting.clear();
         rt.download_errors.clear();
+        rt.closing = false;
     }
 
     /// Start pairing as a new agent called `typed`: make the secret, ask the cloud for a
@@ -1330,6 +1338,10 @@ impl Agent {
         let id = call.id.clone();
         // Held across the spawn: the task takes itself off the list only once it is on it.
         let mut rt = self.0.rt.lock().unwrap();
+        if rt.closing {
+            tracing::info!(call = %id, "call_dropped_signing_out");
+            return;
+        }
         let task = tokio::spawn(async move {
             let body = match me.perform(&call.op, &call.args).await {
                 Ok(result) => json!({"ok": true, "result": result}),
@@ -1646,7 +1658,7 @@ impl Agent {
     /// fenced where it really is). One whose links cannot be followed stays as written.
     pub fn fences(&self) -> Vec<PathBuf> {
         let o = &self.0.opts;
-        [o.home.join("Library/Keychains"), PathBuf::from("/Library/Keychains"), o.state_dir.clone()].into_iter().map(|p| crate::guard::resolved(&p, 0).unwrap_or(p)).collect()
+        [o.home.join("Library/Keychains"), PathBuf::from("/Library/Keychains"), o.state_dir.clone()].into_iter().map(|p| crate::guard::resolved(&p).unwrap_or(p)).collect()
     }
 
     /// How many calls run now.

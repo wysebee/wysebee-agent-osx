@@ -86,6 +86,9 @@ pub struct MemoryVault {
     tokens: Mutex<std::collections::BTreeMap<String, String>>,
     failing: Mutex<Option<String>>,
     deletes_fail: Mutex<bool>,
+    /// While set, the next change waits until it is let go ([`MemoryVault::hold_next`]).
+    held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    waiting: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryVault {
@@ -103,6 +106,19 @@ impl MemoryVault {
         *self.deletes_fail.lock().unwrap() = fail;
     }
 
+    /// Make the next change (set or delete) wait, as a Keychain waits on its unlock prompt,
+    /// until the sender sends (or is dropped).
+    pub fn hold_next(&self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.held.lock().unwrap() = Some(rx);
+        tx
+    }
+
+    /// Whether a change waits now.
+    pub fn waiting(&self) -> bool {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The names kept, whatever `fail_with` says.
     pub fn names(&self) -> Vec<String> {
         self.tokens.lock().unwrap().keys().cloned().collect()
@@ -112,6 +128,15 @@ impl MemoryVault {
         match self.failing.lock().unwrap().clone() {
             Some(e) => Err(e),
             None => Ok(()),
+        }
+    }
+
+    fn wait_if_held(&self) {
+        let held = self.held.lock().unwrap().take();
+        if let Some(rx) = held {
+            self.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = rx.recv();
+            self.waiting.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -124,12 +149,14 @@ impl VaultSecrets for MemoryVault {
 
     fn set(&self, name: &str, token: &str) -> Result<(), String> {
         self.usable()?;
+        self.wait_if_held();
         self.tokens.lock().unwrap().insert(name.to_string(), token.to_string());
         Ok(())
     }
 
     fn delete(&self, name: &str) -> Result<(), String> {
         self.usable()?;
+        self.wait_if_held();
         if *self.deletes_fail.lock().unwrap() {
             return Err("will not let go".into());
         }

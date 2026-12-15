@@ -323,3 +323,35 @@ async fn no_folder_tool_or_program_the_ai_names_reaches_the_keychains_or_the_app
     let fine = call(&agent, &fake, "c5", "program_run", json!({"program": "cat", "args": ["notes.txt"]})).await;
     assert_eq!(fine["result"]["stdout"], "ran\n");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_call_starts_while_signing_out_waits_on_the_vault() {
+    let (fake, bench) = (fake().await, Bench::new());
+    let agent = ready(&bench, &fake).await;
+    // A token being added waits on the Keychain (an unlock prompt), holding the vault...
+    let release = bench.vault.hold_next();
+    let adding = std::thread::spawn({
+        let agent = agent.clone();
+        move || agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN)
+    });
+    common::until("the Keychain waits", || bench.vault.waiting()).await;
+    // ...so signing out waits for it, the pairing not yet forgotten — and the cloud, not told
+    // (it failed), still hands out a call. Each on its own thread, as the window runs them.
+    fake.set(|c| c.delete_status = 500);
+    let signing_out = std::thread::spawn({
+        let agent = agent.clone();
+        move || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(agent.unpair())
+    });
+    common::until("the cloud was asked", || fake.get(|c| c.deletes) == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The call handed out meanwhile is not started: nothing would stop it after.
+    fake.call("late", "rest_get", json!({"entry": "https://acme.atlassian.net", "path": "/x"}));
+    assert_eq!(agent.step().await, Step::Paired { calls: 1 });
+    assert_eq!(agent.running(), 0);
+    release.send(()).unwrap();
+    adding.join().unwrap().unwrap();
+    signing_out.join().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fake.get(|c| !c.results.contains_key("late")), "the late call never ran");
+    assert!(bench.vault.names().is_empty() && agent.status().tokens.is_empty());
+}
