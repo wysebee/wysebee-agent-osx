@@ -24,53 +24,91 @@
 
 use std::path::{Component, Path, PathBuf};
 
+/// What [`reaches`] answers.
+const FENCED: &str = "Wysebee Agent will not run a program the AI chooses on where this Mac keeps its keychains or Wysebee Agent's own files.";
+
+/// Whether `hay` names `path` or something under it: `path` followed by its end or a `/`.
+fn names(hay: &str, path: &str) -> bool {
+    hay.match_indices(path).any(|(at, _)| matches!(hay[at + path.len()..].chars().next(), None | Some('/')))
+}
+
 /// Why the AI may not run a program whose arguments name a path in one of `fences` (resolved),
-/// or None. An argument is read as a path as the program would: `~/` the home folder, a
-/// relative one under `home` (where it runs), and the part after a `=` too (`--file=…`);
-/// compared without case, as macOS' disks are.
+/// or None — a safeguard, not a sandbox: a script file it runs may open any path itself.
+/// An argument is refused when, as it is or percent-decoded, it holds a fence's path (or, for
+/// one under `home`, the path from `home`) anywhere; and it is read as a path as a program
+/// would: as it is, the part after a `=` (`--file=…`), what follows a short flag (`-o…`), a
+/// `file:` URL's path, `~/` the home folder, a relative one under `home` (where it runs) —
+/// through links, missing targets too, and refused when they cannot be followed. Compared
+/// without case, as macOS' disks are.
 pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<String> {
-    let fences: Vec<String> = fences.iter().map(|f| f.to_string_lossy().to_lowercase()).collect();
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    let fences: Vec<String> = fences.iter().map(|f| lower(f)).collect();
+    let home_text = lower(home);
+    let from_home: Vec<String> = fences.iter().filter_map(|f| f.strip_prefix(&format!("{home_text}/")).map(str::to_string)).collect();
     let inside = |p: &str| fences.iter().any(|f| p == f || p.starts_with(&format!("{f}/")));
     for arg in argv {
-        let tail = arg.split_once('=').map(|(_, v)| v);
-        for word in std::iter::once(arg.as_str()).chain(tail).filter(|w| !w.is_empty()) {
+        let decoded = percent_encoding::percent_decode_str(arg).decode_utf8_lossy().to_string();
+        for text in [arg.to_lowercase(), decoded.to_lowercase()] {
+            if fences.iter().chain(&from_home).any(|f| names(&text, f)) {
+                return Some(FENCED.into());
+            }
+        }
+        let mut words = vec![arg.clone()];
+        words.extend(arg.split_once('=').map(|(_, v)| v.to_string()));
+        if arg.starts_with('-') && !arg.starts_with("--") {
+            words.extend(arg.get(2..).map(str::to_string));
+        }
+        for w in words.clone() {
+            if let Some(rest) = w.get(..5).filter(|p| p.eq_ignore_ascii_case("file:")).map(|_| &w[5..]) {
+                // file:///p, file://host/p, file:/p
+                let rest = match rest.strip_prefix("//") {
+                    Some(r) => r.find('/').map_or("", |at| &r[at..]),
+                    None => rest,
+                };
+                words.push(percent_encoding::percent_decode_str(rest).decode_utf8_lossy().to_string());
+            }
+        }
+        for word in words.iter().filter(|w| !w.is_empty()) {
             let path = match word.strip_prefix("~/") {
                 Some(rest) => home.join(rest),
                 None if word == "~" => home.to_path_buf(),
                 None => home.join(word),
             };
-            if inside(&resolved(&path).to_string_lossy().to_lowercase()) {
-                return Some("Wysebee Agent will not run a program the AI chooses on where this Mac keeps its keychains or Wysebee Agent's own files.".into());
+            match resolved(&path, 0) {
+                Some(p) if !inside(&lower(&p)) => {}
+                _ => return Some(FENCED.into()),
             }
         }
     }
     None
 }
 
-/// `path` as the system reads it: through links as far as it exists, each `..` taken after
-/// the links before it are followed (`docs/jump/..` is the folder `jump` leads to's parent,
-/// not `docs`).
-fn resolved(path: &Path) -> PathBuf {
-    let mut plain = PathBuf::new();
+/// How many links one path may go through.
+const MAX_LINKS: usize = 40;
+
+/// `path` as the system reads it, part by part: each link followed as it is met — one to what
+/// is not there too (a program writing there would create its target) — so each `..` is taken
+/// from where the links before it lead. None when the links cannot be followed (a loop, too
+/// many, one that cannot be read).
+fn resolved(path: &Path, links: usize) -> Option<PathBuf> {
+    if links > MAX_LINKS {
+        return None;
+    }
+    let mut cur = PathBuf::new();
     for c in path.components() {
-        match c {
-            // (A `.` inside a path is dropped by `components` already.)
-            Component::ParentDir => {
-                plain = plain.canonicalize().unwrap_or(plain);
-                plain.pop();
-            }
-            other => plain.push(other),
+        // (A `.` inside a path is dropped by `components` already.)
+        if c == Component::ParentDir {
+            cur.pop();
+            continue;
+        }
+        cur.push(c);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            let target = std::fs::read_link(&cur).ok()?;
+            let from = cur.parent().map(Path::to_path_buf).unwrap_or_default();
+            cur = resolved(&from.join(target), links + 1)?;
         }
     }
-    let mut existing = plain.as_path();
-    while !existing.exists() {
-        match existing.parent() {
-            Some(p) => existing = p,
-            None => return plain,
-        }
-    }
-    let rest = plain.strip_prefix(existing).unwrap_or(Path::new(""));
-    existing.canonicalize().map(|real| real.join(rest)).unwrap_or(plain)
+    Some(cur)
 }
 
 /// Disks, booting, recovery and backups.
@@ -174,10 +212,36 @@ mod tests {
         ] {
             assert!(says(&bad).is_some_and(|w| w.contains("keychains")), "{bad:?}");
         }
-        for ok in [vec![], vec!["-la", "Library"], vec!["~"], vec!["docs/report.txt"], vec!["Library/KeychainsBackup"], vec!["--name="], vec!["/tmp/x"]] {
+        // Attached to a short flag, in a file: URL, percent-encoded.
+        let state = home.join("state/state.json");
+        std::fs::create_dir_all(home.join("state")).unwrap();
+        let with_state = vec![keys.clone(), home.join("state")];
+        let says_state = |args: &[&str]| reaches(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &home, &with_state);
+        for bad in [
+            format!("-o{}", state.display()),
+            "-ostate/state.json".to_string(),
+            format!("file://{}", state.display()),
+            format!("--url=FILE://localhost{}", state.display()),
+            format!("file:{}", state.display().to_string().replace('/', "%2F")),
+            "x=%7E%2FLibrary%2FKeychains%2Flogin".to_string(),
+            "-Odocs/jump/../x".to_string(),
+            "~/docs/jump/../x".to_string(),
+            "file:docs/jump/../x".to_string(),
+        ] {
+            assert!(says_state(&[&bad]).is_some(), "{bad}");
+        }
+        assert_eq!(says_state(&["file://host-only"]), None, "a file URL with no path");
+        // A link to what is not there yet: a program writing through it creates its target.
+        std::os::unix::fs::symlink(keys.join("new.txt"), home.join("docs/notes.txt")).unwrap();
+        assert!(says(&["docs/notes.txt"]).is_some());
+        // Links that loop cannot be followed: refused.
+        std::os::unix::fs::symlink(home.join("docs/b"), home.join("docs/a")).unwrap();
+        std::os::unix::fs::symlink(home.join("docs/a"), home.join("docs/b")).unwrap();
+        assert!(says(&["docs/a/x"]).is_some());
+        for ok in [vec![], vec!["-la", "Library"], vec!["~"], vec!["docs/report.txt"], vec!["Library/KeychainsBackup"], vec!["--name="], vec!["/tmp/x"], vec!["-o", "out.txt"], vec!["file:///tmp/x"], vec!["file:/tmp/x"], vec!["~/docs/x"], vec!["-"]] {
             assert_eq!(says(&ok), None, "{ok:?}");
         }
-        assert_eq!(resolved(Path::new("relative/../x")), PathBuf::from("x"), "a path with no root that exists");
+        assert_eq!(resolved(Path::new("relative/../x"), 0), Some(PathBuf::from("x")), "a path with no root");
     }
 
     #[test]

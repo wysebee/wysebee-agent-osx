@@ -140,13 +140,18 @@ in Wysebee needs the matching tool too (its Tools tab).
   body**, only to a URL whose origin is the address's and whose path stays under it (a path with
   `..`, `//`, `\`, `?`, `#`, a space or a control character is refused, encoded ones too), and
   **no redirect is followed**. What it answers, `{status, body}` (the body cut at 200,000
-  characters), has the token and any `Authorization` value hidden — as written, escaped in JSON,
-  percent-encoded, and in a JSON body's decoded strings — and Wysebee Cloud hides them again.
+  characters), has the token and any `Authorization` value hidden however each character is
+  written — as it is, percent-encoded in either case, as a JSON `\u` escape or JSON-escaped, mixed
+  freely — and Wysebee Cloud hides them again.
   Adding, removing and signing out change the vault one at a time.
   The Keychain item is this app's: another program asks you before it reads it. No folder tool
   reaches `~/Library/Keychains`, `/Library/Keychains` or this app's state folder, even in a folder
   you picked (your home folder, say), and Run any program refuses a program whose arguments name
-  them, read as the system would (through links, each `..` after the link before it). Screen control is the exception: an agent that can work this Mac's screen can do what you
+  them, read as the system would (through links, a link to what is not there yet too, each `..`
+  after the link before it), attached to a short flag (`-o…`), as a `file:` URL or
+  percent-encoded. A safeguard, not a sandbox: a script the AI runs can open any path itself;
+  the tokens are kept by the Keychain, which asks before another program reads one. The folder
+  tools refuse a link to what is not there. Screen control is the exception: an agent that can work this Mac's screen can do what you
   can.
 - **The link's secret** (32 random bytes) is made here and kept in the macOS Keychain
   (service `com.wysebee.agent.osx`); the cloud keeps only its SHA-256. It is sent only to

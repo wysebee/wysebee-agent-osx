@@ -188,13 +188,15 @@ pub fn resolve(root: &Path, rel: &str, must_exist: bool, fences: &[PathBuf]) -> 
     let root = root.canonicalize().map_err(|_| format!("The folder {} is not there now.", root.display()))?;
     let joined = root.join(rel);
     let mut existing = joined.as_path();
-    while !existing.exists() {
+    // Without following links: a link to what is not there is not skipped as missing (a write
+    // would follow it, wherever it leads), and fails to resolve below.
+    while std::fs::symlink_metadata(existing).is_err() {
         if must_exist {
             return Err(format!("There is no {} in that folder.", rel.display()));
         }
         existing = existing.parent().unwrap_or(&root);
     }
-    let real = existing.canonicalize().map_err(io)?;
+    let real = existing.canonicalize().map_err(|_| "That path is a link to something that is not there.".to_string())?;
     if !real.starts_with(&root) {
         return Err("That path leads outside the folder.".into());
     }
@@ -644,6 +646,12 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("docs"), dir.path().join("out/back")).unwrap();
         assert_eq!(run(&folders, WRITE, Some("out"), json!({"path": "back/new.txt", "content": "x"})).0, "That path leads outside the folder.");
         assert!(!dir.path().join("docs/new.txt").exists());
+        // A link to what is not there yet, out of the folder: nothing is written through it.
+        std::os::unix::fs::symlink(dir.path().join("docs/planted.txt"), dir.path().join("out/notes-link.txt")).unwrap();
+        assert_eq!(run(&folders, WRITE, Some("out"), json!({"path": "notes-link.txt", "content": "x"})).0, "That path is a link to something that is not there.");
+        assert_eq!(run(&folders, WRITE, Some("out"), json!({"path": "notes-link.txt/deeper.txt", "content": "x"})).0, "That path is a link to something that is not there.");
+        assert_eq!(run(&folders, READ, Some("out"), json!({"path": "notes-link.txt"})).0, "That path is a link to something that is not there.");
+        assert!(!dir.path().join("docs/planted.txt").exists());
         assert!(run(&folders, WRITE, Some("docs"), json!({"path": "x.txt", "content": "x"})).0.contains("is read only"));
         let (wrote, is_error, _) = run(&folders, WRITE, Some("out"), json!({"path": "notes/today.md", "content": "Hello"}));
         assert_eq!((wrote.as_str(), is_error), (r#"{"written":"notes/today.md","bytes":5}"#, false));
@@ -673,6 +681,10 @@ mod tests {
         assert_eq!(run(WRITE, Some("out"), json!({"path": "Library/Keychains/new", "content": "x"})).unwrap_err(), FENCED);
         assert_eq!(run(WRITE, Some("out"), json!({"path": "Library/Keychains/deeper/new", "content": "x"})).unwrap_err(), FENCED);
         assert!(!keys.join("new").exists() && !keys.join("deeper").exists());
+        // Nor through a link to a file there that is not there yet.
+        std::os::unix::fs::symlink(keys.join("planted"), dir.path().join("out/innocent.txt")).unwrap();
+        assert!(run(WRITE, Some("out"), json!({"path": "innocent.txt", "content": "x"})).is_err());
+        assert!(!keys.join("planted").exists());
         // Beside it is fine; a search goes round it.
         assert!(run(LIST, Some("out"), json!({"path": "Library"})).unwrap()["text"].as_str().unwrap().contains("Keychains"));
         let found = run(FIND, None, json!({"query": "notes"})).unwrap()["text"].as_str().unwrap().to_string();

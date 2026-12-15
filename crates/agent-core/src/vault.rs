@@ -132,59 +132,46 @@ static AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(author
 /// a symbol in the value, so "Bearer tokens" in prose stays) is checked in [`hide`].
 static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(basic|bearer|token)(\s+)([A-Za-z0-9._~+/=-]{8,})").unwrap());
 
-/// The ways a secret may be written in an answer: as it is, escaped in a JSON string (with `/`
-/// escaped too, or not) and percent-encoded.
-fn spellings(secret: &str) -> Vec<String> {
-    let json = serde_json::to_string(secret).expect("a string");
-    let json = json[1..json.len() - 1].to_string();
-    let mut out = vec![secret.to_string(), json.replace('/', "\\/"), json, percent_encoding::utf8_percent_encode(secret, percent_encoding::NON_ALPHANUMERIC).to_string()];
-    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    out.dedup();
-    out
-}
-
-/// Each of `secrets` hidden inside every string of `value` (keys too), as decoded: what JSON
-/// escapes (`\u0061`, say) cannot keep one from being seen. Whether anything was.
-fn hide_in(value: &mut Value, secrets: &[&str]) -> bool {
-    let fix = |text: &mut String| {
-        let found = secrets.iter().any(|s| text.contains(s));
-        for s in secrets {
-            *text = text.replace(s, HIDDEN);
-        }
-        found
-    };
-    match value {
-        Value::String(text) => fix(text),
-        Value::Array(items) => items.iter_mut().fold(false, |any, v| hide_in(v, secrets) | any),
-        Value::Object(map) => {
-            let mut any = false;
-            let old = std::mem::take(map);
-            for (mut k, mut v) in old {
-                any |= fix(&mut k);
-                any |= hide_in(&mut v, secrets);
-                map.insert(k, v);
-            }
-            any
-        }
-        _ => false,
+/// A hex digit, in either case.
+fn hex(n: u8) -> String {
+    let c = char::from_digit(u32::from(n), 16).expect("a digit");
+    if c.is_ascii_digit() {
+        c.to_string()
+    } else {
+        format!("[{c}{}]", c.to_ascii_uppercase())
     }
 }
 
-/// `text` with each of `secrets` (the token, the header's value) and anything that looks like a
-/// token hidden — Wysebee Cloud hides them again. A body that is JSON is read, and each secret
-/// hidden in its decoded strings too; then each secret's [`spellings`] wherever they are.
+fn hex_byte(b: u8) -> String {
+    format!("{}{}", hex(b >> 4), hex(b & 15))
+}
+
+/// What matches `secret` however an answer writes it, each character on its own: as it is,
+/// percent-encoded (`%2f` or `%2F`), as a JSON `\u` escape, or JSON-escaped (`\/`, `\"`, `\\`)
+/// — so a mix of them, or a body cut short mid-JSON, keeps nothing of it.
+fn pattern(secret: &str) -> Regex {
+    let mut p = String::new();
+    for ch in secret.chars() {
+        let mut buf = [0u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        let mut alts = vec![regex::escape(text), text.bytes().map(|b| format!("%{}", hex_byte(b))).collect()];
+        let mut units = [0u16; 2];
+        alts.push(ch.encode_utf16(&mut units).iter().map(|u| format!(r"\\u{}{}", hex_byte((u >> 8) as u8), hex_byte(*u as u8))).collect());
+        if matches!(ch, '"' | '\\' | '/') {
+            alts.push(regex::escape(&format!("\\{ch}")));
+        }
+        p.push_str(&format!("(?:{})", alts.join("|")));
+    }
+    regex::RegexBuilder::new(&p).size_limit(1 << 27).build().expect("a secret's pattern")
+}
+
+/// `text` with each of `secrets` (the token, the header's value) — however written, as
+/// [`pattern`] reads it — and anything that looks like a token hidden. Wysebee Cloud hides them
+/// again.
 pub fn hide(text: &str, secrets: &[&str]) -> String {
-    let secrets: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
     let mut text = text.to_string();
-    if let Ok(mut v) = serde_json::from_str::<Value>(&text) {
-        if hide_in(&mut v, &secrets) {
-            text = v.to_string();
-        }
-    }
-    for s in &secrets {
-        for spelled in spellings(s) {
-            text = text.replace(&spelled, HIDDEN);
-        }
+    for s in secrets.iter().filter(|s| !s.is_empty()) {
+        text = pattern(s).replace_all(&text, HIDDEN).into_owned();
     }
     let text = TOKEN.replace_all(&text, HIDDEN);
     let text = AUTH_HEADER.replace_all(&text, |c: &regex::Captures| format!("{}{HIDDEN}", &c[1]));
@@ -381,13 +368,21 @@ mod tests {
         // Escaped in JSON, encoded in a URL, or spelled with \u escapes: hidden all the same.
         let t = "abc/def12345\"q";
         assert_eq!(hide(r#"{"token":"abc\/def12345\"q"}"#, &[t]), r#"{"token":"[hidden]"}"#);
-        assert_eq!(hide(r#"{"token":"\u0061bc/def12345\"q", "list": ["x", "abc/def12345\"q"], "n": 1}"#, &[t]), r#"{"token":"[hidden]","list":["x","[hidden]"],"n":1}"#);
-        assert_eq!(hide(r#"{"abc/def12345\"q": true}"#, &[t]), r#"{"[hidden]":true}"#, "a key too");
+        assert_eq!(hide(r#"{"token":"\u0061bc/def12345\"q", "list": ["x", "abc/def12345\"q"], "n": 1}"#, &[t]), r#"{"token":"[hidden]", "list": ["x", "[hidden]"], "n": 1}"#);
+        assert_eq!(hide(r#"{"abc/def12345\"q": true}"#, &[t]), r#"{"[hidden]": true}"#, "a key too");
         assert_eq!(hide(r#"cut short: {"token":"abc\/def12345\"q"#, &[t]), r#"cut short: {"token":"[hidden]"#);
         assert_eq!(hide("?t=abc%2Fdef12345%22q&x=1", &[t]), "?t=[hidden]&x=1");
         // JSON with no secret in it is left as it was written.
         assert_eq!(hide("{ \"a\" : 1 }", &[t]), "{ \"a\" : 1 }");
-        assert_eq!(spellings("plain"), vec!["plain".to_string()]);
+        // Partly encoded, in either case, or mixed with JSON escapes, cut short or not.
+        let b = "abc/def-12345";
+        for spelled in ["abc%2Fdef-12345", "abc%2fdef%2d12345", "%61bc\\/def-12345", "\\u0061bc/def%2D12345", "abc\\u002Fdef-12345"] {
+            assert_eq!(hide(&format!("[{spelled}]"), &[b]), "[[hidden]]", "{spelled}");
+        }
+        assert_eq!(hide(r#"cut {"t":"\u0061bc\/def-123"#, &[b]), r#"cut {"t":"\u0061bc\/def-123"#, "only the whole secret");
+        // Not ASCII: its UTF-8 bytes percent-encoded, or its UTF-16 units escaped.
+        assert_eq!(hide("é%C3%A9\\u00e9", &["éé"]), "[hidden]\\u00e9");
+        assert_eq!(hide("x\\ud83d\\ude00y", &["😀"]), "x[hidden]y");
         assert_eq!(hide("Basic authentication is used", &[]), "Basic authentication is used", "a long word with no digit or symbol stays");
     }
 
