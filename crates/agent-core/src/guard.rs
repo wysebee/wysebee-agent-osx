@@ -59,23 +59,28 @@ pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<Strin
         // The argument, what follows a short flag (`-o…`), and what follows each `=`, `@` or `<`
         // in it: `--file=…`, a file a program reads as `@file` or `<file` (curl's `-d`,
         // `--data-binary`, `-F name=<file`), nested too (`--form=upload=@file`).
-        let mut words = vec![arg.clone()];
+        // Pieces of the argument, borrowed, not copied; one longer than the system opens as a
+        // path is not resolved (the check above saw it whole).
+        let mut words: Vec<std::borrow::Cow<str>> = vec![arg.as_str().into()];
         if arg.starts_with('-') && !arg.starts_with("--") {
-            words.extend(arg.get(2..).map(str::to_string));
+            words.extend(arg.get(2..).map(Into::into));
         }
-        words.extend(arg.match_indices(['=', '@', '<']).map(|(at, _)| arg[at + 1..].to_string()));
-        for w in words.clone() {
+        words.extend(arg.match_indices(['=', '@', '<']).map(|(at, _)| arg[at + 1..].into()));
+        words.retain(|w| w.len() <= PATH_MAX);
+        for i in 0..words.len() {
+            let w = &words[i];
             if let Some(rest) = w.get(..5).filter(|p| p.eq_ignore_ascii_case("file:")).map(|_| &w[5..]) {
                 // file:///p, file://host/p, file:/p
                 let rest = match rest.strip_prefix("//") {
                     Some(r) => r.find('/').map_or("", |at| &r[at..]),
                     None => rest,
                 };
-                words.push(percent_encoding::percent_decode_str(rest).decode_utf8_lossy().to_string());
+                let decoded = percent_encoding::percent_decode_str(rest).decode_utf8_lossy().into_owned();
+                words.push(decoded.into());
             }
         }
         let mut folders = vec![];
-        for word in words.iter().filter(|w| !w.is_empty()) {
+        for word in words.iter().map(|w| w.as_ref()).filter(|w| !w.is_empty()) {
             for base in &bases {
                 let path = match word.strip_prefix("~/") {
                     Some(rest) => home.join(rest),
@@ -96,6 +101,9 @@ pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<Strin
     }
     None
 }
+
+/// The longest path the system opens, in bytes: a longer piece of an argument is not one.
+const PATH_MAX: usize = 1024;
 
 /// How many folders [`reaches`] reads later relative paths from, home included.
 const MAX_BASES: usize = 64;
@@ -275,6 +283,11 @@ mod tests {
         }
         let many: Vec<String> = (0..MAX_BASES).map(|i| format!("many/{i}")).chain(["many/0".to_string()]).collect();
         assert_eq!(reaches(&many, &home, &fences), None);
+        // A huge argument costs little: its pieces are borrowed, and the long ones not resolved.
+        let started = std::time::Instant::now();
+        assert_eq!(says(&["@".repeat(64 * 1024).as_str()]), None);
+        assert!(says(&[format!("{}=Library/Keychains/x", "@".repeat(64 * 1024)).as_str()]).is_some());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         // Links that loop cannot be followed: refused.
         std::os::unix::fs::symlink(home.join("docs/b"), home.join("docs/a")).unwrap();
         std::os::unix::fs::symlink(home.join("docs/a"), home.join("docs/b")).unwrap();
