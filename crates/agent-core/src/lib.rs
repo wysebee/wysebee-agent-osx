@@ -10,7 +10,8 @@
 //! - [`skills`]: reading a skill's `SKILL.md` and file list, and putting a skill in place.
 //! - [`folders`]: the person's local folders, and the four folder tools over them.
 //! - [`approvals`]: the state file and what the person allowed.
-//! - [`secrets`]: the link's secret, in the Keychain.
+//! - [`secrets`]: the link's secret and the REST API tools' tokens, in the Keychain.
+//! - [`vault`]: the REST API tools' vault and `rest_get`.
 //! - [`cloud`]: which Wysebee Cloud, and the rule its address must pass.
 //! - [`link`]: the protocol's HTTP calls.
 //! - [`signin`]: signing in to Wysebee in the person's browser, so pairing needs no code.
@@ -34,6 +35,7 @@ pub mod screen;
 pub mod secrets;
 pub mod signin;
 pub mod skills;
+pub mod vault;
 
 pub use agent::{Agent, OpenUrl, Options, Status, Step, Timing};
 

@@ -4,7 +4,8 @@
 //! window and menu: [`Agent::status`], [`Agent::start_pairing`], [`Agent::cancel_pairing`],
 //! [`Agent::allow`], [`Agent::revoke`], [`Agent::allow_skill`], [`Agent::revoke_skill`],
 //! [`Agent::skill_folder`], [`Agent::add_folder`], [`Agent::update_folder`],
-//! [`Agent::remove_folder`], [`Agent::set_paused`], [`Agent::unpair`];
+//! [`Agent::remove_folder`], [`Agent::add_token`], [`Agent::remove_token`],
+//! [`Agent::set_paused`], [`Agent::unpair`];
 //! and to pair by signing in (2026-12-09), [`Agent::sign_in`], [`Agent::reconnect`] and
 //! [`Agent::cancel_sign_in`].
 //!
@@ -39,7 +40,8 @@ use crate::cloud::{self, Source};
 use crate::folders::{self, Folder, Mode};
 use crate::link::{self, Call, Client, Failure, Poll, Taken};
 use crate::programs::{self, Program};
-use crate::secrets::SecretStore;
+use crate::secrets::{SecretStore, VaultSecrets};
+use crate::vault;
 use crate::signin::{self, Account};
 use crate::skills::{self, Entry, SyncedFile};
 
@@ -107,6 +109,8 @@ pub struct Options {
     pub cloud_url: Option<String>,
     /// Where the link's secret is kept.
     pub secrets: Arc<dyn SecretStore>,
+    /// Where the REST API tools' tokens are kept (vault.rs).
+    pub vault: Arc<dyn VaultSecrets>,
     /// This Mac's name.
     pub mac_name: String,
     /// The app's version, as sent to the cloud.
@@ -181,6 +185,14 @@ pub struct SkillStatus {
     pub download_error: Option<String>,
 }
 
+/// One of the vault's entries in the window: never its token.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TokenStatus {
+    pub base_url: String,
+    pub auth: vault::Auth,
+    pub user: String,
+}
+
 /// One folder in the window, as the poll reports it, with its number (what Wysebee Desktop
 /// numbers it as for the model) and whether it is there now.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -227,6 +239,8 @@ pub struct Status {
     pub programs: Vec<ProgramStatus>,
     pub skills: Vec<SkillStatus>,
     pub folders: Vec<FolderStatus>,
+    /// The REST API tools' vault: what each token is for, never the token.
+    pub tokens: Vec<TokenStatus>,
     /// How many programs and skills wait for the person's Allow.
     pub waiting: usize,
     /// The skills' files are being downloaded now.
@@ -326,6 +340,8 @@ struct Inner {
     attention: Mutex<Option<Hook>>,
     /// Developer access's background jobs.
     jobs: crate::dev::Jobs,
+    /// The REST API tools' HTTP client: no redirect followed.
+    rest: reqwest::Client,
     /// Stops a sign-in waiting for the person's browser.
     stop_sign_in: Notify,
 }
@@ -387,6 +403,7 @@ impl Agent {
             skilling: tokio::sync::Mutex::new(()),
             attention: Mutex::new(None),
             jobs: crate::dev::Jobs::default(),
+            rest: vault::client(),
             stop_sign_in: Notify::new(),
         }))
     }
@@ -455,6 +472,7 @@ impl Agent {
             storing: rt.storing,
             programs,
             skills,
+            tokens: state.vault.iter().map(|e| TokenStatus { base_url: e.base_url.clone(), auth: e.auth, user: e.user.clone() }).collect(),
             folders: state.folders.iter().enumerate().map(|(i, f)| FolderStatus { id: f.id.clone(), number: i + 1, name: f.name.clone(), path: f.path.display().to_string(), mode: f.mode, description: f.description.clone(), present: f.path.is_dir() }).collect(),
             cloud_url,
             cloud_url_source,
@@ -523,6 +541,12 @@ impl Agent {
     /// The pairing is over here: the link, the programs, their approvals and the secret
     /// go, and whatever runs is stopped.
     fn forget(&self, note: Option<&str>) {
+        // The tokens go with the pairing: a new pairing is a new agent.
+        for e in self.0.store.get().vault {
+            if let Err(e) = self.0.opts.vault.delete(&e.base_url) {
+                tracing::warn!(error = %e, "token_not_deleted");
+            }
+        }
         self.0.store.update(|s| s.forget_link());
         self.0.jobs.stop_all();
         // The skills' copies go with the pairing, the person's own files in them too.
@@ -1013,6 +1037,42 @@ impl Agent {
         Ok(())
     }
 
+    /// The person typed an API token for `base_url` (the REST API tools' vault): `auth`
+    /// `basic` (with `user`, an email or user name) or `bearer`. The token goes into the
+    /// Keychain only; one already kept for that base URL is replaced.
+    pub fn add_token(&self, base_url: &str, auth: &str, user: &str, token: &str) -> Result<String, String> {
+        if !self.0.store.get().link.is_some_and(|l| l.agent.is_some()) {
+            return Err("This Mac is not paired.".into());
+        }
+        let base_url = vault::canonical(base_url)?;
+        let auth = vault::Auth::parse(auth)?;
+        let user = vault::checked_user(auth, user)?;
+        let token = vault::checked_token(token)?;
+        let state = self.0.store.get();
+        if !state.vault.iter().any(|e| e.base_url == base_url) && state.vault.len() >= vault::MAX_ENTRIES {
+            return Err(format!("At most {} tokens: remove one first.", vault::MAX_ENTRIES));
+        }
+        self.0.opts.vault.set(&base_url, token)?;
+        let entry = vault::Entry { base_url: base_url.clone(), auth, user };
+        self.0.store.update(|s| match s.vault.iter_mut().find(|e| e.base_url == entry.base_url) {
+            Some(e) => *e = entry,
+            None => s.vault.push(entry),
+        });
+        tracing::info!("token_added");
+        Ok(base_url)
+    }
+
+    /// The person removed the token for `base_url`: the tools that use it say there is none.
+    pub fn remove_token(&self, base_url: &str) -> Result<(), String> {
+        if !self.0.store.get().vault.iter().any(|e| e.base_url == base_url) {
+            return Err(format!("There is no token for {base_url} here."));
+        }
+        self.0.opts.vault.delete(base_url)?;
+        self.0.store.update(|s| s.vault.retain(|e| e.base_url != base_url));
+        tracing::info!("token_removed");
+        Ok(())
+    }
+
     /// "Let Wysebee run programs on this Mac": off pauses. Pausing stops what runs now,
     /// and answers those calls as paused.
     pub async fn set_paused(&self, paused: bool) {
@@ -1242,6 +1302,7 @@ impl Agent {
             "ios_dev" => self.ios_dev(args).await,
             "skill_run" => self.skill_run(args).await,
             "folder_call" => self.folder_call(args).await,
+            "rest_get" => self.rest_get(args).await,
             other => Err(format!("Wysebee Agent for Mac cannot do '{other}'.")),
         }
     }
@@ -1295,7 +1356,7 @@ impl Agent {
         let path = self.0.opts.path.as_deref();
         let exe = programs::resolve(command, path).ok_or_else(|| format!("There is no program '{command}' on this Mac."))?;
         // What the AI may not run on its own (guard.rs): a safeguard, not a sandbox.
-        if let Some(why) = crate::guard::refusal(&exe, &argv) {
+        if let Some(why) = crate::guard::refusal(&exe, &argv).or_else(|| crate::guard::reaches(&argv, &self.0.opts.home, &self.fences())) {
             tracing::info!(program = %exe.display(), "any_program_refused");
             return Err(why);
         }
@@ -1484,7 +1545,31 @@ impl Agent {
         };
         tracing::info!(tool = %tool, "folder_tool_started");
         // File work blocks: off the async threads.
-        tokio::task::spawn_blocking(move || folders::call(&state.folders, &tool, folder.as_deref(), &inner)).await.map_err(|e| format!("The folder tool stopped: {e}"))?
+        let fences = self.fences();
+        tokio::task::spawn_blocking(move || folders::call(&state.folders, &fences, &tool, folder.as_deref(), &inner)).await.map_err(|e| format!("The folder tool stopped: {e}"))?
+    }
+
+    /// `rest_get` `{entry, path, query}`: one GET, with the token the vault keeps for `entry`,
+    /// to `entry + path` only; no redirect followed; the token hidden from the answer (vault.rs).
+    async fn rest_get(&self, args: &Value) -> Result<Value, String> {
+        let state = self.0.store.get();
+        if state.paused {
+            return Err(PAUSED.into());
+        }
+        let req = vault::request(args)?;
+        let missing = || format!("There is no API token for {} on this Mac. The person can add it in Wysebee Agent, on this Mac (API tokens).", req.entry);
+        let entry = state.vault.iter().find(|e| e.base_url == req.entry).ok_or_else(missing)?.clone();
+        let token = self.0.opts.vault.get(&entry.base_url)?.ok_or_else(missing)?;
+        let url = vault::target(&req)?;
+        tracing::info!("rest_get");
+        vault::get(&self.0.rest, url, &entry, &token, &self.0.opts.version, self.0.opts.timing.time_limit).await
+    }
+
+    /// What no folder tool or program the AI names may reach: the Keychains folders (the
+    /// person's and the Mac's) and this app's state folder — each resolved, when it is there.
+    pub fn fences(&self) -> Vec<PathBuf> {
+        let o = &self.0.opts;
+        [o.home.join("Library/Keychains"), PathBuf::from("/Library/Keychains"), o.state_dir.clone()].into_iter().map(|p| p.canonicalize().unwrap_or(p)).collect()
     }
 
     /// How many calls run now.

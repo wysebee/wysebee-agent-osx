@@ -57,6 +57,7 @@ dependencies = [
  "hex",
  "image",
  "pdf-extract",
+ "percent-encoding",
  "quick-xml 0.42.0",
  "rand 0.8.8",
  "regex",
@@ -68,6 +69,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "zip",
 ]
 

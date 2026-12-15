@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_core::secrets::MemorySecrets;
+use agent_core::secrets::{MemorySecrets, MemoryVault};
 use agent_core::{Agent, Options, Step, Timing};
 use axum::extract::{Form, Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -400,6 +400,7 @@ impl Fake {
 pub struct Bench {
     pub dir: tempfile::TempDir,
     pub secrets: Arc<MemorySecrets>,
+    pub vault: Arc<MemoryVault>,
     pub screen: Arc<FakeScreen>,
     pub browser: Arc<FakeBrowser>,
 }
@@ -492,6 +493,7 @@ impl Bench {
         Bench {
             dir,
             secrets: Arc::new(MemorySecrets::new()),
+            vault: Arc::new(MemoryVault::new()),
             screen: Arc::new(FakeScreen { actions: Mutex::new(vec![]), failing: Mutex::new(None) }),
             browser: Arc::new(FakeBrowser { opened: Mutex::new(vec![]), does: Mutex::new(Does::SignIn), cloud: Mutex::new(None) }),
         }
@@ -535,6 +537,7 @@ impl Bench {
             path: Some(self.bin().into_os_string()),
             cloud_url: cloud_url.map(str::to_string),
             secrets: self.secrets.clone(),
+            vault: self.vault.clone(),
             mac_name: "Test MacBook Pro with a very long name indeed.local".into(),
             version: "0.1.0".into(),
             timing,

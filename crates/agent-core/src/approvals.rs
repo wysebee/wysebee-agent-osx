@@ -185,6 +185,11 @@ pub struct State {
     /// another account can be chosen. Kept until they sign in.
     #[serde(default)]
     pub signed_out: bool,
+    /// The REST API tools' vault (vault.rs): each entry's base URL, how its token is sent and
+    /// its user — **never the token**, which is in the Keychain. Forgotten on unpairing, the
+    /// tokens with them.
+    #[serde(default)]
+    pub vault: Vec<crate::vault::Entry>,
 }
 
 impl State {
@@ -330,6 +335,7 @@ impl State {
         self.android_dev = false;
         self.ios_dev = false;
         self.account = None;
+        self.vault.clear();
     }
 }
 

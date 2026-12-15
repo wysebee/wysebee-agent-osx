@@ -16,8 +16,59 @@
 //! (`screen_action`) or run through Developer access's shell (`dev_shell`, the person's other
 //! switch): a list cannot be complete, which is why Run any program stays off until the person
 //! turns it on.
+//!
+//! **Nor where the app keeps its secrets** (2026-12-15, the REST API tools' vault): an argument
+//! that names a path in a fence — the Keychains folders, this app's state folder — refuses the
+//! program ([`reaches`]). The tokens themselves are Keychain items only this app reads; any
+//! other program asks the person first, and `security` is refused above.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+/// Why the AI may not run a program whose arguments name a path in one of `fences` (resolved),
+/// or None. An argument is read as a path as the program would: `~/` the home folder, a
+/// relative one under `home` (where it runs), and the part after a `=` too (`--file=…`);
+/// compared without case, as macOS' disks are.
+pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<String> {
+    let fences: Vec<String> = fences.iter().map(|f| f.to_string_lossy().to_lowercase()).collect();
+    let inside = |p: &str| fences.iter().any(|f| p == f || p.starts_with(&format!("{f}/")));
+    for arg in argv {
+        let tail = arg.split_once('=').map(|(_, v)| v);
+        for word in std::iter::once(arg.as_str()).chain(tail).filter(|w| !w.is_empty()) {
+            let path = match word.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None if word == "~" => home.to_path_buf(),
+                None => home.join(word),
+            };
+            if inside(&resolved(&path).to_string_lossy().to_lowercase()) {
+                return Some("Wysebee Agent will not run a program the AI chooses on where this Mac keeps its keychains or Wysebee Agent's own files.".into());
+            }
+        }
+    }
+    None
+}
+
+/// `path` with its `.` and `..` read, and through links as far as it exists.
+fn resolved(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for c in path.components() {
+        match c {
+            // (A `.` inside a path is dropped by `components` already.)
+            Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other),
+        }
+    }
+    let mut existing = plain.as_path();
+    while !existing.exists() {
+        match existing.parent() {
+            Some(p) => existing = p,
+            None => return plain,
+        }
+    }
+    let rest = plain.strip_prefix(existing).unwrap_or(Path::new(""));
+    existing.canonicalize().map(|real| real.join(rest)).unwrap_or(plain)
+}
 
 /// Disks, booting, recovery and backups.
 const DISK: &[&str] = &[
@@ -90,6 +141,35 @@ mod tests {
 
     fn says(exe: &str, argv: &[&str]) -> Option<String> {
         refusal(Path::new(exe), &argv.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn no_argument_may_name_a_fenced_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let keys = home.join("Library/Keychains");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        std::os::unix::fs::symlink(&keys, home.join("docs/keys")).unwrap();
+        let fences = vec![keys.clone(), PathBuf::from("/Library/Keychains")];
+        let says = |args: &[&str]| reaches(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &home, &fences);
+        for bad in [
+            vec!["Library/Keychains/login.keychain-db"],
+            vec!["~/Library/Keychains"],
+            vec!["-n", "LIBRARY/keychains/x"],
+            vec!["--file=~/Library/Keychains/x"],
+            vec![keys.to_str().unwrap()],
+            vec!["docs/../Library/./Keychains/x"],
+            vec!["docs/keys/login.keychain-db"],
+            vec!["/Library/Keychains/System.keychain"],
+            vec!["/../Library/Keychains"],
+        ] {
+            assert!(says(&bad).is_some_and(|w| w.contains("keychains")), "{bad:?}");
+        }
+        for ok in [vec![], vec!["-la", "Library"], vec!["~"], vec!["docs/report.txt"], vec!["Library/KeychainsBackup"], vec!["--name="], vec!["/tmp/x"]] {
+            assert_eq!(says(&ok), None, "{ok:?}");
+        }
+        assert_eq!(resolved(Path::new("relative/../x")), PathBuf::from("x"), "a path with no root that exists");
     }
 
     #[test]

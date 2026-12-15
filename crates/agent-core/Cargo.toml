@@ -22,6 +22,8 @@ hex.workspace = true
 image.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
 
 # The link secret's home (secrets.rs).
 [target.'cfg(target_os = "macos")'.dependencies]

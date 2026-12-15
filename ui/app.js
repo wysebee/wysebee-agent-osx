@@ -3,7 +3,8 @@
 // It asks the shell for `status` each second and draws it; every button is one command.
 // Everything that comes from Wysebee Cloud (an agent's name, a program's name,
 // description and command line, a skill's name, scripts and file paths) — and every
-// folder's name, path and description — is put on the page as text, never as HTML.
+// folder's name, path and description, and every token's address and user — is put on the
+// page as text, never as HTML. A token is only ever typed here: it is never read back.
 
 'use strict';
 
@@ -25,6 +26,9 @@ let drawnFolders = '';
 // removal is being confirmed.
 let editing = null;
 let confirmingRemove = null;
+let drawnTokens = '';
+// The token whose removal is being confirmed (its address).
+let confirmingToken = null;
 
 function showError(message) {
   $('error').textContent = message || '';
@@ -218,6 +222,65 @@ function drawFolders(folders) {
   }
 }
 
+function drawTokens(tokens) {
+  const key = JSON.stringify([tokens, confirmingToken]);
+  if (key === drawnTokens) return;
+  drawnTokens = key;
+  const list = $('tokens');
+  list.replaceChildren();
+  $('no-tokens').hidden = tokens.length > 0;
+  for (const t of tokens) {
+    const item = el('li', 'program');
+    const head = el('div', 'head');
+    head.append(el('span', 'name', t.base_url), el('span', 'state', t.auth === 'basic' ? 'Email and token' : 'Bearer'));
+    item.append(head);
+    if (t.user) item.append(el('div', 'muted', t.user));
+    const actions = el('div', 'actions row');
+    if (confirmingToken === t.base_url) {
+      actions.append(el('span', 'muted', 'Remove it from the Keychain? The tools for this address stop working until you add it again.'));
+      const yes = el('button', 'danger', 'Remove');
+      yes.addEventListener('click', async () => {
+        confirmingToken = null;
+        await run('remove_token', { baseUrl: t.base_url });
+      });
+      const no = el('button', '', 'Keep it');
+      no.addEventListener('click', () => { confirmingToken = null; drawTokens(tokens); });
+      actions.append(yes, no);
+    } else {
+      const replace = el('button', '', 'Replace…');
+      replace.addEventListener('click', () => openTokenForm(t));
+      const remove = el('button', 'danger', 'Remove…');
+      remove.addEventListener('click', () => { confirmingToken = t.base_url; drawTokens(tokens); });
+      actions.append(replace, remove);
+    }
+    item.append(actions);
+    list.append(item);
+  }
+}
+
+function tokenAuth() {
+  return document.querySelector('input[name="token-auth"]:checked').value;
+}
+
+// The form, empty to add a token, or with an entry's address and user to replace its token.
+function openTokenForm(t) {
+  $('token-url').value = t ? t.base_url : '';
+  $('token-url').readOnly = !!t;
+  for (const r of document.querySelectorAll('input[name="token-auth"]')) r.checked = r.value === (t ? t.auth : 'basic');
+  $('token-user').value = t ? t.user : '';
+  $('token-secret').value = '';
+  $('token-user-row').hidden = tokenAuth() !== 'basic';
+  $('token-form').hidden = false;
+  $('token-add-row').hidden = true;
+  (t ? $('token-secret') : $('token-url')).focus();
+}
+
+function closeTokenForm() {
+  $('token-secret').value = '';
+  $('token-form').hidden = true;
+  $('token-add-row').hidden = false;
+}
+
 // The form, to add the folder at `path` (a string) or change the folder `f` (an object).
 function openFolderForm(target) {
   const adding = typeof target === 'string';
@@ -251,6 +314,7 @@ function toolRows(s) {
     { name: 'Programs you allow', ops: 'Run local program', text: 'The programs set up for the agent in Wysebee, each run only after you allow it here: an argument list, never a shell; 60 seconds at most.', state: counted(allowed(s.programs || []), (s.programs || []).length, 'None set up') },
     { name: 'Skill scripts', ops: 'skill_run', text: 'The scripts a skill\'s SKILL.md declares, run in its folder on this Mac once you allow the skill.', state: counted(allowed(s.skills || []), (s.skills || []).length, 'No skills') },
     { name: 'Folders', ops: 'folder_find · folder_list · folder_read · folder_write', text: 'Find, list, read and (if you let it) write files in the folders you pick in the Folders tab — nothing else on this Mac.', state: !paired ? { text: 'After signing in', kind: '' } : s.folders.length ? { text: `${s.folders.length} folder${s.folders.length === 1 ? '' : 's'}`, kind: 'ok' } : { text: 'None picked', kind: '' } },
+    { name: 'REST API tools', ops: 'rest_get', text: 'Reads (a GET, nothing changed) from Jira, Confluence, Bitbucket and your own APIs, with the tokens in the API tokens tab — which only this app reads.', state: !paired ? { text: 'After signing in', kind: '' } : (s.tokens || []).length ? { text: `${s.tokens.length} token${s.tokens.length === 1 ? '' : 's'}`, kind: 'ok' } : { text: 'No tokens', kind: '' } },
     { name: 'Run any program', ops: 'program_run', text: 'Any program the agent names, with your rights — never through a shell; dangerous ones are refused.', state: switched(s.any_program) },
     { name: 'See and control the screen', ops: 'screen_screenshot · screen_action', text: 'Screenshots, the mouse and the keyboard.', state: switched(s.screen_control) },
     { name: 'Work as a developer', ops: 'dev_shell · dev_job · dev_file', text: 'zsh and bash commands and files anywhere on this Mac, as you; background jobs.', state: switched(s.dev_access) },
@@ -329,6 +393,7 @@ function draw(s) {
   const any = paired && (s.programs.length > 0 || s.skills.length > 0);
   $('tab-programs').hidden = !any;
   $('tab-folders').hidden = !paired;
+  $('tab-tokens').hidden = !paired;
   $('settings-paired').hidden = !paired;
   $('account-signout').hidden = !paired;
   $('waiting-count').textContent = String(s.waiting || 0);
@@ -363,8 +428,11 @@ function draw(s) {
     drawPrograms(s.programs);
     drawSkills(s.skills);
     drawFolders(s.folders);
+    drawTokens(s.tokens || []);
   } else {
     closeFolderForm();
+    closeTokenForm();
+    confirmingToken = null;
     confirmingRemove = null;
     $('unpair-confirm').hidden = true;
     $('unpair-row').hidden = false;
@@ -540,6 +608,26 @@ $('unpair-yes').addEventListener('click', async () => {
   drawnPrograms = '';
   drawnSkills = '';
   drawnFolders = '';
+  drawnTokens = '';
+});
+$('token-add').addEventListener('click', () => openTokenForm(null));
+$('token-cancel').addEventListener('click', closeTokenForm);
+for (const r of document.querySelectorAll('input[name="token-auth"]')) {
+  r.addEventListener('change', () => { $('token-user-row').hidden = tokenAuth() !== 'basic'; });
+}
+$('token-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  showError('');
+  const args = { baseUrl: $('token-url').value, auth: tokenAuth(), user: $('token-user').value, token: $('token-secret').value };
+  // The token leaves the page at once, whatever the answer: it is typed again if refused.
+  $('token-secret').value = '';
+  try {
+    await invoke('add_token', args);
+    closeTokenForm();
+  } catch (e) {
+    showError(String(e));
+  }
+  await refresh();
 });
 $('folder-add').addEventListener('click', async () => {
   showError('');

@@ -1,4 +1,5 @@
-//! Where the link's secret is kept: the macOS Keychain, never the state file.
+//! Where the link's secret, and the REST API tools' tokens, are kept: the macOS Keychain,
+//! never the state file.
 //!
 //! The secret is 32 random bytes (base64url) this app makes when pairing starts; Wysebee
 //! Cloud keeps only its SHA-256. It is sent as `Authorization: Bearer` to the cloud the
@@ -69,6 +70,65 @@ impl SecretStore for MemorySecrets {
     }
 }
 
+/// The REST API tools' tokens (vault.rs), each under its entry's base URL. The app installs
+/// [`KeychainVault`]; **every test uses [`MemoryVault`]** and never touches the real Keychain.
+pub trait VaultSecrets: Send + Sync {
+    /// The token kept for `name`; None when there is none.
+    fn get(&self, name: &str) -> Result<Option<String>, String>;
+    fn set(&self, name: &str, token: &str) -> Result<(), String>;
+    /// Removes it; removing what is not there is fine.
+    fn delete(&self, name: &str) -> Result<(), String>;
+}
+
+/// Tokens kept in memory: the tests' vault.
+#[derive(Default)]
+pub struct MemoryVault {
+    tokens: Mutex<std::collections::BTreeMap<String, String>>,
+    failing: Mutex<Option<String>>,
+}
+
+impl MemoryVault {
+    pub fn new() -> MemoryVault {
+        MemoryVault::default()
+    }
+
+    /// Make every later call fail with `error`, or work again with None.
+    pub fn fail_with(&self, error: Option<&str>) {
+        *self.failing.lock().unwrap() = error.map(str::to_string);
+    }
+
+    /// The names kept, whatever `fail_with` says.
+    pub fn names(&self) -> Vec<String> {
+        self.tokens.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn usable(&self) -> Result<(), String> {
+        match self.failing.lock().unwrap().clone() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl VaultSecrets for MemoryVault {
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        self.usable()?;
+        Ok(self.tokens.lock().unwrap().get(name).cloned())
+    }
+
+    fn set(&self, name: &str, token: &str) -> Result<(), String> {
+        self.usable()?;
+        self.tokens.lock().unwrap().insert(name.to_string(), token.to_string());
+        Ok(())
+    }
+
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.usable()?;
+        self.tokens.lock().unwrap().remove(name);
+        Ok(())
+    }
+}
+
 /// The Keychain item's service: the app's bundle identifier.
 pub const KEYCHAIN_SERVICE: &str = "com.wysebee.agent.osx";
 /// The Keychain item's account for the default state folder (the installed app).
@@ -80,12 +140,26 @@ pub const KEYCHAIN_ACCOUNT: &str = "link-secret";
 /// state folder (`WYSEBEE_AGENT_STATE_DIR`, `scripts/run_dev.sh`) pairs without replacing
 /// the installed copy's secret.
 pub fn keychain_account(state_dir: &std::path::Path, default_dir: &std::path::Path) -> String {
+    account_for(KEYCHAIN_ACCOUNT, state_dir, default_dir)
+}
+
+/// The REST API tools' Keychain items' accounts begin with this, then a space and the base URL.
+pub const VAULT_ACCOUNT: &str = "vault";
+
+/// What the vault's items' accounts begin with for a state folder: [`VAULT_ACCOUNT`] for the
+/// default one, else `vault <hash>`, as [`keychain_account`] does — so a development copy's
+/// tokens are its own.
+pub fn vault_prefix(state_dir: &std::path::Path, default_dir: &std::path::Path) -> String {
+    account_for(VAULT_ACCOUNT, state_dir, default_dir)
+}
+
+fn account_for(base: &str, state_dir: &std::path::Path, default_dir: &std::path::Path) -> String {
     if state_dir == default_dir {
-        return KEYCHAIN_ACCOUNT.to_string();
+        return base.to_string();
     }
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(state_dir.as_os_str().as_encoded_bytes());
-    format!("{KEYCHAIN_ACCOUNT} {}", &hex::encode(digest)[..16])
+    format!("{base} {}", &hex::encode(digest)[..16])
 }
 
 /// The login keychain (`secrets/keychain.rs`): the one file the tests never run, since they
@@ -93,7 +167,7 @@ pub fn keychain_account(state_dir: &std::path::Path, default_dir: &std::path::Pa
 #[cfg(target_os = "macos")]
 mod keychain;
 #[cfg(target_os = "macos")]
-pub use keychain::Keychain;
+pub use keychain::{Keychain, KeychainVault};
 
 #[cfg(test)]
 mod tests {
@@ -109,6 +183,26 @@ mod tests {
         assert!(dev.starts_with("link-secret ") && dev.len() == "link-secret ".len() + 16, "{dev}");
         assert_ne!(dev, local);
         assert_eq!(dev, keychain_account(Path::new("/Users/a/Library/Application Support/Wysebee Agent Dev/dev"), default));
+        assert_eq!(vault_prefix(default, default), "vault");
+        assert_eq!(vault_prefix(Path::new("/Users/a/Library/Application Support/Wysebee Agent Dev/dev"), default), dev.replace("link-secret", "vault"));
+    }
+
+    #[test]
+    fn the_memory_vault_keeps_a_token_per_name_and_can_be_made_to_fail() {
+        let v = MemoryVault::new();
+        assert_eq!(v.get("https://a").unwrap(), None);
+        v.delete("https://a").unwrap();
+        v.set("https://a", "one").unwrap();
+        v.set("https://b", "two").unwrap();
+        v.set("https://a", "three").unwrap();
+        assert_eq!((v.get("https://a").unwrap().as_deref(), v.names()), (Some("three"), vec!["https://a".to_string(), "https://b".to_string()]));
+        v.fail_with(Some("locked"));
+        assert_eq!(v.get("https://a").unwrap_err(), "locked");
+        assert_eq!(v.set("https://a", "x").unwrap_err(), "locked");
+        assert_eq!(v.delete("https://a").unwrap_err(), "locked");
+        v.fail_with(None);
+        v.delete("https://a").unwrap();
+        assert_eq!(v.names(), vec!["https://b".to_string()]);
     }
 
     #[test]

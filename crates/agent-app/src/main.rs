@@ -29,7 +29,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use agent_core::secrets::{self, Keychain};
+use agent_core::secrets::{self, Keychain, KeychainVault};
 use agent_core::{agent, approvals, cloud, programs, Agent, Options, Timing};
 use serde_json::Value;
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -181,6 +181,18 @@ async fn remove_folder(agent: State<'_, Agent>, id: String) -> Result<(), String
     agent.remove_folder(&id)
 }
 
+/// The REST API tools' vault: the token goes to the Keychain only, and is never sent back to
+/// the window.
+#[tauri::command]
+async fn add_token(agent: State<'_, Agent>, base_url: String, auth: String, user: String, token: String) -> Result<String, String> {
+    agent.add_token(&base_url, &auth, &user, &token)
+}
+
+#[tauri::command]
+async fn remove_token(agent: State<'_, Agent>, base_url: String) -> Result<(), String> {
+    agent.remove_token(&base_url)
+}
+
 #[tauri::command]
 async fn set_paused(agent: State<'_, Agent>, paused: bool) -> Result<(), String> {
     agent.set_paused(paused).await;
@@ -286,6 +298,8 @@ fn main() {
         cloud_url: std::env::var(cloud::ENV).ok(),
         // The installed app's folder keeps `link-secret`; another folder has its own item.
         secrets: Arc::new(Keychain { account: secrets::keychain_account(&state_dir, &default_dir) }),
+        // The REST API tools' tokens: an item per base URL, beside the link's secret.
+        vault: Arc::new(KeychainVault { prefix: secrets::vault_prefix(&state_dir, &default_dir) }),
         mac_name: mac_name(),
         version: agent_core::VERSION.into(),
         timing: Timing::default(),
@@ -309,7 +323,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_dialog::init())
         .manage(agent)
-        .invoke_handler(tauri::generate_handler![status, start_pairing, sign_in, reconnect, cancel_sign_in, cancel_pairing, allow, revoke, allow_skill, revoke_skill, show_skill_folder, choose_folder, add_folder, update_folder, remove_folder, set_paused, set_any_program, set_screen_control, set_dev_access, set_android_dev, set_ios_dev, unpair, set_autostart, set_theme])
+        .invoke_handler(tauri::generate_handler![status, start_pairing, sign_in, reconnect, cancel_sign_in, cancel_pairing, allow, revoke, allow_skill, revoke_skill, show_skill_folder, choose_folder, add_folder, update_folder, remove_folder, add_token, remove_token, set_paused, set_any_program, set_screen_control, set_dev_access, set_android_dev, set_ios_dev, unpair, set_autostart, set_theme])
         .setup(move |app| {
             // A menu bar app: no Dock icon, no app menu.
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);

@@ -24,7 +24,7 @@ use std::time::Duration;
 use agent_core::agent::{Agent, Options, Timing};
 use agent_core::approvals::Standing;
 use agent_core::programs;
-use agent_core::secrets::MemorySecrets;
+use agent_core::secrets::{MemorySecrets, MemoryVault};
 
 #[tokio::main]
 async fn main() {
@@ -40,6 +40,7 @@ async fn main() {
         path: Some(programs::search_path(std::env::var_os("PATH").as_deref())),
         cloud_url: std::env::var("WYSEBEE_CLOUD_URL").ok(),
         secrets: Arc::new(MemorySecrets::new()),
+        vault: Arc::new(MemoryVault::new()),
         mac_name: "Headless Mac".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         timing: Timing::default(),

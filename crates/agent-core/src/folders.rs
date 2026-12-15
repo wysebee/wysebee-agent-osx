@@ -20,6 +20,9 @@
 //! - **Nothing outside the folders**: a path is relative to its folder, never absolute, never
 //!   `..`; what it names is resolved through links and must still be inside the folder
 //!   ([`resolve`]). Writing refuses a read-only folder, whatever the call says.
+//! - **Never where the app keeps its secrets** (2026-12-15, the REST API tools' vault): the
+//!   fences the agent hands in — the Keychains folders and this app's state folder — are
+//!   refused even inside a picked folder (the home folder, say), and a search does not go in.
 //! - **Bounded**: files read up to [`MAX_FILE_BYTES`] (a picture [`MAX_IMAGE_BYTES`]), text
 //!   cut to [`MAX_TOOL_RESULT_CHARS`] ([`truncate`]), a search over at most [`MAX_SCANNED`]
 //!   entries answering [`MAX_FOUND`], a listing [`MAX_LISTED`], sheets [`MAX_ROWS`] rows, a
@@ -169,7 +172,15 @@ pub fn truncate(text: String) -> String {
 /// Where `rel` is inside `root`, through links, or why not: never absolute, never `..`, and
 /// still inside the folder once resolved. `must_exist` false (a write): the nearest part
 /// that exists is checked, and the rest is made below it.
-pub fn resolve(root: &Path, rel: &str, must_exist: bool) -> Result<PathBuf, String> {
+/// What a folder tool answers for a path inside a fence.
+pub const FENCED: &str = "That is where this Mac keeps its keychains or Wysebee Agent's own files: no folder tool reaches it.";
+
+/// Whether `path` (resolved) is in one of `fences` (resolved too).
+fn fenced(path: &Path, fences: &[PathBuf]) -> bool {
+    fences.iter().any(|f| path.starts_with(f))
+}
+
+pub fn resolve(root: &Path, rel: &str, must_exist: bool, fences: &[PathBuf]) -> Result<PathBuf, String> {
     let rel = Path::new(rel.trim());
     if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
         return Err("Give a path inside the folder, like reports/q3.pdf: no full paths and no '..'.".into());
@@ -189,7 +200,11 @@ pub fn resolve(root: &Path, rel: &str, must_exist: bool) -> Result<PathBuf, Stri
     }
     // What does not exist yet (a write's new file and folders) goes below what does.
     let rest = joined.strip_prefix(existing).unwrap_or(Path::new(""));
-    Ok(if rest.as_os_str().is_empty() { real } else { real.join(rest) })
+    let out = if rest.as_os_str().is_empty() { real } else { real.join(rest) };
+    if fenced(&out, fences) {
+        return Err(FENCED.into());
+    }
+    Ok(out)
 }
 
 /// A file system error, as the model reads it.
@@ -221,19 +236,19 @@ fn matches(name: &str, query: &str) -> bool {
 }
 
 /// Files whose names match `query`, in `folders` (each with its number, from 1).
-fn find_files(folders: &[(usize, &Folder)], query: &str, max_scanned: usize) -> Value {
+fn find_files(folders: &[(usize, &Folder)], query: &str, max_scanned: usize, fences: &[PathBuf]) -> Value {
     let mut found = vec![];
     let mut scanned = 0;
     for (number, f) in folders {
         let Ok(root) = f.path.canonicalize() else { continue };
-        let mut stack = vec![root.clone()];
+        let mut stack = if fenced(&root, fences) { vec![] } else { vec![root.clone()] };
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 scanned += 1;
                 let name = entry.file_name().to_string_lossy().to_string();
                 let kind = entry.file_type().ok();
                 if kind.is_some_and(|k| k.is_dir()) {
-                    if !SKIPPED.contains(&name.as_str()) {
+                    if !SKIPPED.contains(&name.as_str()) && !fenced(&entry.path(), fences) {
                         stack.push(entry.path());
                     }
                 } else if kind.is_some_and(|k| k.is_file()) && matches(&name, query) && found.len() < MAX_FOUND {
@@ -252,8 +267,8 @@ fn find_files(folders: &[(usize, &Folder)], query: &str, max_scanned: usize) -> 
     json!({"files": found, "incomplete": more})
 }
 
-fn list(f: &Folder, args: &Value) -> Result<Value, String> {
-    let dir = resolve(&f.path, arg(args, "path"), true)?;
+fn list(f: &Folder, args: &Value, fences: &[PathBuf]) -> Result<Value, String> {
+    let dir = resolve(&f.path, arg(args, "path"), true, fences)?;
     if !dir.is_dir() {
         return Err("That is a file, not a folder: read it with folder_read.".into());
     }
@@ -283,9 +298,9 @@ fn extension(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
-fn read_file(f: &Folder, args: &Value) -> Result<Read, String> {
+fn read_file(f: &Folder, args: &Value, fences: &[PathBuf]) -> Result<Read, String> {
     let rel = arg(args, "path");
-    let path = resolve(&f.path, rel, true)?;
+    let path = resolve(&f.path, rel, true, fences)?;
     if path.is_dir() {
         return Err("That is a folder: list it with folder_list.".into());
     }
@@ -382,7 +397,7 @@ pub fn sheets_text(path: &Path, only: &str, max_rows: usize) -> Result<String, S
     Ok(out)
 }
 
-fn write_file(f: &Folder, args: &Value) -> Result<Value, String> {
+fn write_file(f: &Folder, args: &Value, fences: &[PathBuf]) -> Result<Value, String> {
     if f.mode != Mode::Write {
         return Err(format!("{} is read only: the person did not let Wysebee write there.", f.path.display()));
     }
@@ -391,7 +406,7 @@ fn write_file(f: &Folder, args: &Value) -> Result<Value, String> {
         return Err(format!("A file written here is at most {MAX_WRITE_CHARS} characters."));
     }
     let rel = arg(args, "path");
-    let path = resolve(&f.path, rel, false)?;
+    let path = resolve(&f.path, rel, false, fences)?;
     if rel.trim().is_empty() || path.is_dir() {
         return Err("Give the file's path inside the folder, like notes/today.md.".into());
     }
@@ -403,7 +418,8 @@ fn write_file(f: &Folder, args: &Value) -> Result<Value, String> {
 /// One `folder_call` on this app's `folders` (blocking file work: call it off the async
 /// threads): `tool`, the folder by its id (`None`: every folder, for `folder_find` only) and
 /// the model's other arguments. Answers `{"text", "picture"?}`, or why not.
-pub fn call(folders: &[Folder], tool: &str, folder: Option<&str>, args: &Value) -> Result<Value, String> {
+/// One folder tool. `fences`: what no tool reaches, resolved (the agent's).
+pub fn call(folders: &[Folder], fences: &[PathBuf], tool: &str, folder: Option<&str>, args: &Value) -> Result<Value, String> {
     if ![FIND, LIST, READ, WRITE].contains(&tool) {
         return Err(format!("There is no folder tool '{tool}'."));
     }
@@ -416,11 +432,11 @@ pub fn call(folders: &[Folder], tool: &str, folder: Option<&str>, args: &Value) 
     match tool {
         FIND => {
             let chosen: Vec<(usize, &Folder)> = folders.iter().enumerate().filter(|(i, _)| picked.is_none_or(|p| p == *i)).map(|(i, f)| (i + 1, f)).collect();
-            Ok(text(find_files(&chosen, arg(args, "query"), MAX_SCANNED)))
+            Ok(text(find_files(&chosen, arg(args, "query"), MAX_SCANNED, fences)))
         }
-        LIST => list(one()?, args).map(text),
-        WRITE => write_file(one()?, args).map(text),
-        _ => match read_file(one()?, args)? {
+        LIST => list(one()?, args, fences).map(text),
+        WRITE => write_file(one()?, args, fences).map(text),
+        _ => match read_file(one()?, args, fences)? {
             Read::Text(t) => Ok(json!({"text": truncate(t)})),
             Read::Shown { note, image } => Ok(json!({"text": note, "picture": image})),
         },
@@ -519,7 +535,7 @@ mod tests {
 
     /// One call: its text, whether it was refused, and its picture.
     fn run(folders: &[Folder], tool: &str, folder: Option<&str>, args: Value) -> (String, bool, Option<Value>) {
-        match call(folders, tool, folder, &args) {
+        match call(folders, &[], tool, folder, &args) {
             Ok(v) => (v["text"].as_str().unwrap().to_string(), false, v.get("picture").cloned()),
             Err(e) => (e, true, None),
         }
@@ -601,7 +617,7 @@ mod tests {
         assert_eq!(read("reports/2026/budget.xlsx").0, "## Budget\nRent\t1200\n");
         let book = folders[0].path.join("reports/2026/budget.xlsx");
         assert_eq!(sheets_text(&book, "", 0).unwrap(), "## Budget\n…[1 more rows]\n", "a long sheet is cut");
-        let few = find_files(&[(1, &folders[0])], "zzz", 2);
+        let few = find_files(&[(1, &folders[0])], "zzz", 2, &[]);
         assert_eq!(few["incomplete"], true, "a search stops after so many entries");
         assert!(run(&folders, READ, Some("docs"), json!({"path": "reports/2026/budget.xlsx", "sheet": "Nope"})).0.contains("The sheets: Budget"));
         assert_eq!(run(&folders, READ, Some("docs"), json!({"path": "reports/2026/budget.xlsx", "sheet": "Budget"})).0, "## Budget\nRent\t1200\n");
@@ -640,6 +656,31 @@ mod tests {
         std::fs::remove_dir_all(dir.path().join("out")).unwrap();
         assert!(run(&folders, LIST, Some("out"), json!({})).0.contains("is not there now"));
         assert!(run(&folders, FIND, Some("out"), json!({"query": "x"})).0.contains("\"files\":[]"));
+    }
+
+    #[test]
+    fn no_tool_reaches_a_fence_even_inside_a_picked_folder() {
+        let (dir, folders) = setup();
+        // A fence inside the folder that may be written (a home folder holds Library/Keychains).
+        let keys = dir.path().join("out/Library/Keychains");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("notes-secret.txt"), "secret").unwrap();
+        std::fs::write(dir.path().join("out/Library/notes-ok.txt"), "x").unwrap();
+        let fences = vec![keys.canonicalize().unwrap()];
+        let run = |tool: &str, folder: Option<&str>, args: Value| call(&folders, &fences, tool, folder, &args);
+        assert_eq!(run(READ, Some("out"), json!({"path": "Library/Keychains/notes-secret.txt"})).unwrap_err(), FENCED);
+        assert_eq!(run(LIST, Some("out"), json!({"path": "Library/Keychains"})).unwrap_err(), FENCED);
+        assert_eq!(run(WRITE, Some("out"), json!({"path": "Library/Keychains/new", "content": "x"})).unwrap_err(), FENCED);
+        assert_eq!(run(WRITE, Some("out"), json!({"path": "Library/Keychains/deeper/new", "content": "x"})).unwrap_err(), FENCED);
+        assert!(!keys.join("new").exists() && !keys.join("deeper").exists());
+        // Beside it is fine; a search goes round it.
+        assert!(run(LIST, Some("out"), json!({"path": "Library"})).unwrap()["text"].as_str().unwrap().contains("Keychains"));
+        let found = run(FIND, None, json!({"query": "notes"})).unwrap()["text"].as_str().unwrap().to_string();
+        assert!(found.contains("notes-ok.txt") && !found.contains("notes-secret"), "{found}");
+        // A picked folder that is a fence: nothing in it is found or read.
+        let inside = vec![folder("keys", &keys, Mode::Read)];
+        assert!(call(&inside, &fences, FIND, None, &json!({"query": "notes"})).unwrap()["text"].as_str().unwrap().contains("\"files\":[]"));
+        assert_eq!(call(&inside, &fences, LIST, Some("keys"), &json!({})).unwrap_err(), FENCED);
     }
 
     #[test]
