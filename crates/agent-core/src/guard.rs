@@ -46,6 +46,9 @@ pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<Strin
     let home_text = lower(home);
     let from_home: Vec<String> = fences.iter().filter_map(|f| f.strip_prefix(&format!("{home_text}/")).map(str::to_string)).collect();
     let inside = |p: &str| fences.iter().any(|f| p == f || p.starts_with(&format!("{f}/")));
+    // Where a relative path may be read from: home (where the program runs), and each folder an
+    // earlier argument names — a program may change to it (`tar -C`, `git -C`, `--directory=`).
+    let mut bases = vec![home.to_path_buf()];
     for arg in argv {
         let decoded = percent_encoding::percent_decode_str(arg).decode_utf8_lossy().to_string();
         for text in [arg.to_lowercase(), decoded.to_lowercase()] {
@@ -53,16 +56,14 @@ pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<Strin
                 return Some(FENCED.into());
             }
         }
+        // The argument, what follows a short flag (`-o…`), and what follows each `=`, `@` or `<`
+        // in it: `--file=…`, a file a program reads as `@file` or `<file` (curl's `-d`,
+        // `--data-binary`, `-F name=<file`), nested too (`--form=upload=@file`).
         let mut words = vec![arg.clone()];
-        words.extend(arg.split_once('=').map(|(_, v)| v.to_string()));
         if arg.starts_with('-') && !arg.starts_with("--") {
             words.extend(arg.get(2..).map(str::to_string));
         }
-        // What a program reads from a file it is given as `@file` (curl's `-d`, `--data-binary`)
-        // or `<file` (curl's `-F name=<file`).
-        for w in words.clone() {
-            words.extend(w.strip_prefix(['@', '<']).map(str::to_string));
-        }
+        words.extend(arg.match_indices(['=', '@', '<']).map(|(at, _)| arg[at + 1..].to_string()));
         for w in words.clone() {
             if let Some(rest) = w.get(..5).filter(|p| p.eq_ignore_ascii_case("file:")).map(|_| &w[5..]) {
                 // file:///p, file://host/p, file:/p
@@ -73,20 +74,31 @@ pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<Strin
                 words.push(percent_encoding::percent_decode_str(rest).decode_utf8_lossy().to_string());
             }
         }
+        let mut folders = vec![];
         for word in words.iter().filter(|w| !w.is_empty()) {
-            let path = match word.strip_prefix("~/") {
-                Some(rest) => home.join(rest),
-                None if word == "~" => home.to_path_buf(),
-                None => home.join(word),
-            };
-            match resolved(&path, 0) {
-                Some(p) if !inside(&lower(&p)) => {}
-                _ => return Some(FENCED.into()),
+            for base in &bases {
+                let path = match word.strip_prefix("~/") {
+                    Some(rest) => home.join(rest),
+                    None if word == "~" => home.to_path_buf(),
+                    None => base.join(word),
+                };
+                match resolved(&path, 0) {
+                    Some(p) if !inside(&lower(&p)) => folders.extend(Some(p).filter(|p| p.is_dir())),
+                    _ => return Some(FENCED.into()),
+                }
+            }
+        }
+        for f in folders {
+            if bases.len() < MAX_BASES && !bases.contains(&f) {
+                bases.push(f);
             }
         }
     }
     None
 }
+
+/// How many folders [`reaches`] reads later relative paths from, home included.
+const MAX_BASES: usize = 64;
 
 /// How many links one path may go through.
 const MAX_LINKS: usize = 40;
@@ -237,6 +249,7 @@ mod tests {
             "@lib/state/state.json".to_string(),
             "-d@lib/state/state.json".to_string(),
             "f=<lib/state/state.json".to_string(),
+            "--form=upload=@lib/state/state.json".to_string(),
             "file:docs/jump/../x".to_string(),
         ] {
             assert!(says_state(&[&bad]).is_some(), "{bad}");
@@ -245,6 +258,23 @@ mod tests {
         // A link to what is not there yet: a program writing through it creates its target.
         std::os::unix::fs::symlink(keys.join("new.txt"), home.join("docs/notes.txt")).unwrap();
         assert!(says(&["docs/notes.txt"]).is_some());
+        // A folder named earlier may be where a later relative path is read from.
+        for bad in [
+            vec!["-cf", "-", "-C", "Library", "Keychains/login.keychain-db"],
+            vec!["--directory=Library", "Keychains"],
+            vec!["-CLibrary", "Keychains/x"],
+            vec!["-C", "docs", "keys/x"],
+        ] {
+            assert!(says(&bad).is_some(), "{bad:?}");
+        }
+        assert_eq!(says(&["-C", "Library", "Preferences/x"]), None);
+        assert_eq!(says(&["a=b=c", "x@y<z"]), None);
+        // Folders past the limit are not taken as places to read from.
+        for i in 0..MAX_BASES {
+            std::fs::create_dir_all(home.join(format!("many/{i}"))).unwrap();
+        }
+        let many: Vec<String> = (0..MAX_BASES).map(|i| format!("many/{i}")).chain(["many/0".to_string()]).collect();
+        assert_eq!(reaches(&many, &home, &fences), None);
         // Links that loop cannot be followed: refused.
         std::os::unix::fs::symlink(home.join("docs/b"), home.join("docs/a")).unwrap();
         std::os::unix::fs::symlink(home.join("docs/a"), home.join("docs/b")).unwrap();
