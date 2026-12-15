@@ -185,16 +185,19 @@ pub struct State {
     /// another account can be chosen. Kept until they sign in.
     #[serde(default)]
     pub signed_out: bool,
-    /// The REST API tools' vault (vault.rs): each entry's base URL, how its token is sent and
-    /// its user — **never the token**, which is in the Keychain. Forgotten on unpairing, the
-    /// tokens with them.
+    /// The REST API tools' vault (vault.rs): each credential's id, name, base URL, how its token
+    /// is sent and its user — **never the token**, which is in the Keychain. The person's on this
+    /// Mac: kept through unpairing.
     #[serde(default)]
     pub vault: Vec<crate::vault::Entry>,
-    /// The base URLs whose token the Keychain would not delete when they were forgotten: no
-    /// tool uses them; each is tried again until it is gone (`Agent::retry_leftovers`), and the
-    /// window says so meanwhile. Kept through unpairing.
+    /// The credentials (ids) this pairing's agent may use: allowed by the person here, forgotten
+    /// with the pairing.
     #[serde(default)]
-    pub vault_leftovers: Vec<String>,
+    pub vault_grants: Vec<String>,
+    /// The credentials a call of this pairing named without a grant: the person is asked, in the
+    /// Vault tab. Forgotten with the pairing.
+    #[serde(default)]
+    pub vault_asks: Vec<String>,
 }
 
 impl State {
@@ -340,7 +343,9 @@ impl State {
         self.android_dev = false;
         self.ios_dev = false;
         self.account = None;
-        self.vault.clear();
+        // The vault stays (the person's), what this pairing was allowed of it goes.
+        self.vault_grants.clear();
+        self.vault_asks.clear();
     }
 }
 

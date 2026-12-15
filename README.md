@@ -59,24 +59,27 @@ and write**, and say what it holds if you like. The agent's folder tools (`folde
 / **Make read only**, **Edit** and **Remove…** change it later. The folders are numbered here
 as the agent sees them. There is nothing to approve: you chose each one here.
 
-### API tokens
+### Vault
 
 The agent's REST API tools — Jira, Confluence, Bitbucket and your own APIs, set up on its
-Tools tab in Wysebee — read with an API token that lives **only on this Mac**. Under **API
-tokens**, click **Add a token…**, give the address it is for (a Jira or Confluence site like
-`https://your-team.atlassian.net`; `https://api.bitbucket.org`; your own API's base URL, as set
-in Wysebee), how it is sent (**Email and token**, Atlassian's; or **Bearer token**) and paste
-the token. It goes into the Keychain and is not shown again: **Replace…** types a new one,
-**Remove…** takes it out. They are forgotten when you sign out; one the Keychain will not delete
-then is listed (in the Account tab too), unused, and tried again each time the app starts or a
-token changes. The tools only read: each call is
-one GET, to that address only.
+Tools tab in Wysebee — read with a credential from this Mac's **vault**, whose token lives
+**only on this Mac**. Under **Vault**, click **Add a credential…**, give it a name (`Acme Jira`),
+the address it is for (a Jira or Confluence site like `https://your-team.atlassian.net`;
+`https://api.bitbucket.org`; your own API's base URL), how it is sent (**Email and token**,
+Atlassian's; or **Bearer token**) and paste the token. It goes into the Keychain and is not shown
+again: **Replace…** types a new one, **Remove…** takes it out. Wysebee sees each credential's
+name, address and kind — never the user or token — so each tool's settings can pick one.
+
+The vault is yours: it needs no sign-in and **stays when you sign out**. The signed-in agent may
+use a credential only once you **Allow** it here; the first call that needs one asks (the Vault
+tab shows a count), and **Revoke** takes it back. Replacing a credential, or signing in again,
+asks again. The tools only read: each call is one GET, to the credential's address only.
 
 ### What else Wysebee may do here (Settings)
 
 The window has these tabs: **Account** (signing in, then this Mac's agent and Sign out),
 **Tools**, **Programs** (shown when the agent has programs or skills here), **Folders**,
-**API tokens** and **Settings**, in light or dark (Settings → Appearance: System, Light, Dark).
+**Vault** and **Settings**, in light or dark (Settings → Appearance: System, Light, Dark).
 Under Settings, "What Wysebee may do on this Mac", besides running the programs you allow:
 
 - **Run any program**: the agent names a program and its arguments itself. Disk, backup,
@@ -132,18 +135,21 @@ in Wysebee needs the matching tool too (its Tools tab).
   a search. Paused, nothing is answered.
 - **Only the operations above**: `ping`, `local_run`, `skill_run`, `folder_call`, `rest_get` and
   those of the switches under Settings. Anything else is refused.
-- **API tokens: only in the Keychain, never seen elsewhere** (`wysebee-cloud`'s
+- **Vault tokens: only in the Keychain, never seen elsewhere** (`wysebee-cloud`'s
   `docs/protocol/rest-api.md`). A token is typed here and kept as a Keychain item for its
-  address; the state file keeps the address, how it is sent and the user, never the token, and
-  the poll does not mention them. A `rest_get` call names the address (`entry`), a path and query
-  parameters: the token kept for that address is sent as `Authorization` in **one GET with no
-  body**, only to a URL whose origin is the address's and whose path stays under it (a path with
+  credential's id; the state file keeps the credential's name, address, how it is sent and the
+  user, never the token, and the poll reports each one's id, name, address and kind only. A
+  `rest_get` call names the credential (`credential`, its id), a path and query parameters: it is
+  refused unless you allowed that credential for this sign-in, then its token is sent as
+  `Authorization` in **one GET with no body**, only to a URL whose origin is the credential's
+  address's and whose path stays under it (a path with
   `..`, `//`, `\`, `?`, `#`, a space or a control character is refused, encoded ones too), and
   **no redirect is followed**. What it answers, `{status, body}` (the body cut at 200,000
   characters), has the token and any `Authorization` value hidden however each character is
   written — as it is, percent-encoded in either case, as a JSON `\u` escape or JSON-escaped, mixed
   freely — and Wysebee Cloud hides them again.
-  Adding, removing and signing out change the vault one at a time.
+  Saving, removing, allowing and a call's read of a credential with its token happen one at a
+  time; signing out touches no credential and no Keychain item of the vault.
   The Keychain item is this app's: another program asks you before it reads it. No folder tool
   reaches `~/Library/Keychains`, `/Library/Keychains` or this app's state folder, even in a folder
   you picked (your home folder, say), and Run any program refuses a program whose arguments name
@@ -239,7 +245,7 @@ Sandbox is off on purpose.
 | --- | --- |
 | State: the pairing (link id, agent, cloud address), who signed in (email and name; never a token), the pause switch, the agent's programs as the cloud last sent them, what you allowed, the folders you picked (forgotten when you unpair) | `~/Library/Application Support/Wysebee Agent/state.json` |
 | The link's secret | Keychain, generic password, service `com.wysebee.agent.osx`, account `link-secret` (another state folder: `link-secret <16 hex digits of the folder path's SHA-256>`) |
-| Each API token | Keychain, generic password, service `com.wysebee.agent.osx`, account `vault <address>` (another state folder: `vault <16 hex digits> <address>`); its address, how it is sent and its user are in `state.json` (forgotten when you sign out) |
+| Each vault token | Keychain, generic password, service `com.wysebee.agent.osx`, account `vault <credential id>` (another state folder: `vault <16 hex digits> <credential id>`); its name, address, how it is sent and its user are in `state.json` (kept when you sign out), with which credentials this sign-in may use (forgotten when you sign out) |
 | The approved copy of each skill (its synced files, and any you put there) | `~/Library/Application Support/Wysebee Agent/skills/<name>/` |
 | Skill files downloaded and checked, by SHA-256 (shown while a skill waits; never run) | `~/Library/Application Support/Wysebee Agent/skill-cache/` |
 | The log (truncated per launch; to the terminal instead when started from one) | `~/Library/Application Support/Wysebee Agent/agent.log` |

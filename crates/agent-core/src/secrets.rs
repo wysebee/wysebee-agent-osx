@@ -70,7 +70,7 @@ impl SecretStore for MemorySecrets {
     }
 }
 
-/// The REST API tools' tokens (vault.rs), each under its entry's base URL. The app installs
+/// The REST API tools' tokens (vault.rs), each under its credential's id. The app installs
 /// [`KeychainVault`]; **every test uses [`MemoryVault`]** and never touches the real Keychain.
 pub trait VaultSecrets: Send + Sync {
     /// The token kept for `name`; None when there is none.
@@ -179,7 +179,7 @@ pub fn keychain_account(state_dir: &std::path::Path, default_dir: &std::path::Pa
     account_for(KEYCHAIN_ACCOUNT, state_dir, default_dir)
 }
 
-/// The REST API tools' Keychain items' accounts begin with this, then a space and the base URL.
+/// The REST API tools' Keychain items' accounts begin with this, then a space and the credential's id.
 pub const VAULT_ACCOUNT: &str = "vault";
 
 /// What the vault's items' accounts begin with for a state folder: [`VAULT_ACCOUNT`] for the

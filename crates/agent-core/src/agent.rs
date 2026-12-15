@@ -4,7 +4,8 @@
 //! window and menu: [`Agent::status`], [`Agent::start_pairing`], [`Agent::cancel_pairing`],
 //! [`Agent::allow`], [`Agent::revoke`], [`Agent::allow_skill`], [`Agent::revoke_skill`],
 //! [`Agent::skill_folder`], [`Agent::add_folder`], [`Agent::update_folder`],
-//! [`Agent::remove_folder`], [`Agent::add_token`], [`Agent::remove_token`],
+//! [`Agent::remove_folder`], the vault's [`Agent::save_credential`],
+//! [`Agent::remove_credential`], [`Agent::allow_credential`], [`Agent::disallow_credential`],
 //! [`Agent::set_paused`], [`Agent::unpair`];
 //! and to pair by signing in (2026-12-09), [`Agent::sign_in`], [`Agent::reconnect`] and
 //! [`Agent::cancel_sign_in`].
@@ -185,12 +186,18 @@ pub struct SkillStatus {
     pub download_error: Option<String>,
 }
 
-/// One of the vault's entries in the window: never its token.
+/// One of the vault's credentials in the window: never its token.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct TokenStatus {
+pub struct CredentialStatus {
+    pub id: String,
+    pub name: String,
     pub base_url: String,
     pub auth: vault::Auth,
     pub user: String,
+    /// This pairing's agent may use it.
+    pub allowed: bool,
+    /// A call of this pairing asked for it: the person is asked to allow it.
+    pub asked: bool,
 }
 
 /// One folder in the window, as the poll reports it, with its number (what Wysebee Desktop
@@ -239,10 +246,8 @@ pub struct Status {
     pub programs: Vec<ProgramStatus>,
     pub skills: Vec<SkillStatus>,
     pub folders: Vec<FolderStatus>,
-    /// The REST API tools' vault: what each token is for, never the token.
-    pub tokens: Vec<TokenStatus>,
-    /// Base URLs whose token the Keychain has not let go of yet (tried again).
-    pub tokens_left: Vec<String>,
+    /// The REST API tools' vault: each credential, never its token.
+    pub credentials: Vec<CredentialStatus>,
     /// How many programs and skills wait for the person's Allow.
     pub waiting: usize,
     /// The skills' files are being downloaded now.
@@ -294,6 +299,8 @@ pub enum Step {
 }
 
 pub const PAUSED: &str = "Wysebee Agent is paused on that Mac. The person can turn 'Let Wysebee run programs on this Mac' back on in Wysebee Agent.";
+/// A vault change that names a credential no longer there.
+pub const GONE: &str = "That credential is not in the vault any more.";
 /// A `program_run` while "Let Wysebee run any program on this Mac" is off.
 pub const ANY_OFF: &str = "Running any program is off on that Mac. Only the programs the person allowed run there; they can turn on 'Let Wysebee run any program on this Mac' in Wysebee Agent.";
 /// A screen call while "Let Wysebee see and control this Mac's screen" is off.
@@ -344,8 +351,7 @@ struct Inner {
     jobs: crate::dev::Jobs,
     /// The REST API tools' HTTP client: no redirect followed.
     rest: reqwest::Client,
-    /// One change to the vault at a time, signing out's too: a token added while the pairing
-    /// is forgotten must not come back after it.
+    /// One change to the vault at a time, and a credential read with its token as one.
     vaulting: Mutex<()>,
     /// Stops a sign-in waiting for the person's browser.
     stop_sign_in: Notify,
@@ -398,7 +404,7 @@ impl Agent {
     pub fn open(opts: Options) -> Agent {
         let store = Store::open(&opts.state_dir);
         let seen_waiting = waiting_keys(&store.get());
-        let agent = Agent(Arc::new(Inner {
+        Agent(Arc::new(Inner {
             opts,
             store,
             client: Client::new(),
@@ -411,10 +417,7 @@ impl Agent {
             rest: vault::client(),
             vaulting: Mutex::new(()),
             stop_sign_in: Notify::new(),
-        }));
-        // Tokens an earlier sign-out could not take out of the Keychain: tried again.
-        agent.retry_left_tokens();
-        agent
+        }))
     }
 
     /// Called when a program starts waiting for the person's Allow (the shell shows the
@@ -481,8 +484,11 @@ impl Agent {
             storing: rt.storing,
             programs,
             skills,
-            tokens_left: state.vault_leftovers.clone(),
-            tokens: state.vault.iter().map(|e| TokenStatus { base_url: e.base_url.clone(), auth: e.auth, user: e.user.clone() }).collect(),
+            credentials: state
+                .vault
+                .iter()
+                .map(|e| CredentialStatus { id: e.id.clone(), name: e.name.clone(), base_url: e.base_url.clone(), auth: e.auth, user: e.user.clone(), allowed: state.vault_grants.contains(&e.id), asked: state.vault_asks.contains(&e.id) })
+                .collect(),
             folders: state.folders.iter().enumerate().map(|(i, f)| FolderStatus { id: f.id.clone(), number: i + 1, name: f.name.clone(), path: f.path.display().to_string(), mode: f.mode, description: f.description.clone(), present: f.path.is_dir() }).collect(),
             cloud_url,
             cloud_url_source,
@@ -548,22 +554,11 @@ impl Agent {
         Ok(read)
     }
 
-    /// The pairing is over here: the link, the programs, their approvals and the secret
-    /// go, and whatever runs is stopped.
-    ///
-    /// Nothing here waits on the Keychain's tokens: they are listed as left over, and
-    /// [`Agent::clean_vault`] (which each caller awaits) deletes them off the async workers.
+    /// The pairing is over here: the link, the programs, their approvals, the vault's grants and
+    /// the secret go, and whatever runs is stopped. The vault itself stays (the person's): no
+    /// Keychain item of it is touched.
     fn forget(&self, note: Option<&str>) {
-        // The link first, its tokens listed to go with it (a new pairing is a new agent) — in
-        // one change, so a token being added sees the pairing gone ([`Agent::add_token`]).
-        self.0.store.update(|s| {
-            for e in std::mem::take(&mut s.vault) {
-                if !s.vault_leftovers.contains(&e.base_url) {
-                    s.vault_leftovers.push(e.base_url);
-                }
-            }
-            s.forget_link();
-        });
+        self.0.store.update(|s| s.forget_link());
         // Then what runs is stopped: a call handed out by a poll still on its way finds the
         // link gone and does not start ([`Agent::start_call`]).
         for (_, running) in self.0.rt.lock().unwrap().running.drain() {
@@ -587,16 +582,6 @@ impl Agent {
         rt.note = note.map(str::to_string);
         rt.seen_waiting.clear();
         rt.download_errors.clear();
-    }
-
-    /// The tokens a sign-out left over, deleted from the Keychain on a blocking thread: it may
-    /// wait on the person (an unlock prompt), and the async workers — polling, Pause — must not.
-    async fn clean_vault(&self) {
-        if self.0.store.get().vault_leftovers.is_empty() {
-            return;
-        }
-        let me = self.clone();
-        tokio::task::spawn_blocking(move || me.retry_left_tokens()).await.unwrap_or_default();
     }
 
     /// Start pairing as a new agent called `typed`: make the secret, ask the cloud for a
@@ -832,7 +817,6 @@ impl Agent {
         if let Some(link) = self.0.store.get().link.filter(|l| l.agent.is_none()) {
             self.tell_unpaired(&link).await;
             self.forget(None);
-            self.clean_vault().await;
             self.0.kick.notify_one();
         }
     }
@@ -843,7 +827,6 @@ impl Agent {
         if let Some(link) = self.0.store.get().link {
             let told = self.tell_unpaired(&link).await;
             self.forget((!told).then_some("Wysebee Cloud could not be told. Unpair this Mac in Wysebee too, under Devices."));
-            self.clean_vault().await;
             // Signed out: the next sign-in asks for the person again.
             self.0.store.update(|s| s.signed_out = true);
             tracing::info!(told, "unpaired_here");
@@ -1067,93 +1050,95 @@ impl Agent {
         Ok(())
     }
 
-    /// The person typed an API token for `base_url` (the REST API tools' vault): `auth`
-    /// `basic` (with `user`, an email or user name) or `bearer`. The token goes into the
-    /// Keychain only; one already kept for that base URL is replaced.
-    pub fn add_token(&self, base_url: &str, auth: &str, user: &str, token: &str) -> Result<String, String> {
+    /// The person saved a credential in the Vault tab: `name` theirs, `base_url` where it is
+    /// used, `auth` `basic` (with `user`, an email or user name) or `bearer`, and the token, which
+    /// goes into the Keychain only. With `id`, that credential is replaced (its grant goes: the
+    /// person allows it again, as what it reaches may have changed); without, a new one is made.
+    /// No pairing is needed: the vault is the person's. Its id.
+    pub fn save_credential(&self, id: Option<&str>, name: &str, base_url: &str, auth: &str, user: &str, token: &str) -> Result<String, String> {
+        let name = vault::checked_name(name)?;
         let base_url = vault::canonical(base_url)?;
         let auth = vault::Auth::parse(auth)?;
         let user = vault::checked_user(auth, user)?;
         let token = vault::checked_token(token)?;
         let lock = self.0.vaulting.lock().unwrap();
-        self.retry_leftovers(&lock);
         let state = self.0.store.get();
-        if !state.link.is_some_and(|l| l.agent.is_some()) {
-            return Err("This Mac is not paired.".into());
-        }
-        if !state.vault.iter().any(|e| e.base_url == base_url) && state.vault.len() >= vault::MAX_ENTRIES {
-            return Err(format!("At most {} tokens: remove one first.", vault::MAX_ENTRIES));
-        }
-        self.0.opts.vault.set(&base_url, token)?;
-        let entry = vault::Entry { base_url: base_url.clone(), auth, user };
-        // Kept only if still paired, checked in the same change: a sign-out while the Keychain
-        // waited has forgotten the pairing, and the token must not come back after it.
+        let id = match id {
+            Some(id) if state.vault.iter().any(|e| e.id == id) => id.to_string(),
+            Some(_) => return Err(GONE.into()),
+            None if state.vault.len() >= vault::MAX_ENTRIES => return Err(format!("At most {} credentials: remove one first.", vault::MAX_ENTRIES)),
+            None => vault::new_id(),
+        };
+        let new = !state.vault.iter().any(|e| e.id == id);
+        self.0.opts.vault.set(&id, token)?;
+        let entry = vault::Entry { id: id.clone(), name, base_url, auth, user };
         let saved = self.0.store.try_update(|s| {
-            if !s.link.as_ref().is_some_and(|l| l.agent.is_some()) {
-                return Err("This Mac is not paired.".to_string());
-            }
-            s.vault_leftovers.retain(|u| *u != entry.base_url);
-            match s.vault.iter_mut().find(|e| e.base_url == entry.base_url) {
+            s.vault_grants.retain(|g| *g != entry.id);
+            s.vault_asks.retain(|g| *g != entry.id);
+            match s.vault.iter_mut().find(|e| e.id == entry.id) {
                 Some(e) => *e = entry,
                 None => s.vault.push(entry),
             }
-            Ok(())
         });
-        if let Err(why) = saved.and_then(|kept| kept) {
-            // Not kept where a sign-out would find it: taken back out of the Keychain (an entry
-            // it replaced goes too: its token was overwritten), or else left over.
-            let kept = self.0.opts.vault.delete(&base_url).is_err();
-            self.0.store.update(|s| {
-                s.vault.retain(|e| e.base_url != base_url);
-                if kept && !s.vault_leftovers.contains(&base_url) {
-                    s.vault_leftovers.push(base_url.clone());
+        if let Err(why) = saved {
+            // Not kept where the vault lists it: a new one's token is taken back out.
+            if new {
+                if let Err(e) = self.0.opts.vault.delete(&id) {
+                    tracing::warn!(error = %e, "credential_not_taken_back");
                 }
-            });
+            }
             return Err(why);
         }
         drop(lock);
-        tracing::info!("token_added");
-        Ok(base_url)
+        tracing::info!("credential_saved");
+        self.0.kick.notify_one();
+        Ok(id)
     }
 
-    /// The person removed the token for `base_url`: the tools that use it say there is none.
-    pub fn remove_token(&self, base_url: &str) -> Result<(), String> {
+    /// The person removed a credential: its token leaves the Keychain, then the vault lists it
+    /// no more. If the Keychain keeps the token, the credential stays listed and this says so.
+    pub fn remove_credential(&self, id: &str) -> Result<(), String> {
         let lock = self.0.vaulting.lock().unwrap();
-        self.retry_leftovers(&lock);
-        if !self.0.store.get().vault.iter().any(|e| e.base_url == base_url) {
-            return Err(format!("There is no token for {base_url} here."));
+        if !self.0.store.get().vault.iter().any(|e| e.id == id) {
+            return Err(GONE.into());
         }
-        self.0.opts.vault.delete(base_url)?;
-        self.0.store.update(|s| s.vault.retain(|e| e.base_url != base_url));
+        self.0.opts.vault.delete(id)?;
+        self.0.store.update(|s| {
+            s.vault.retain(|e| e.id != id);
+            s.vault_grants.retain(|g| g != id);
+            s.vault_asks.retain(|g| g != id);
+        });
         drop(lock);
-        tracing::info!("token_removed");
+        tracing::info!("credential_removed");
+        self.0.kick.notify_one();
         Ok(())
     }
 
-    /// Tries again to delete the tokens the Keychain kept when they were forgotten; those it
-    /// still keeps stay listed. Under the vault's lock (`_held`).
-    fn retry_leftovers(&self, _held: &std::sync::MutexGuard<'_, ()>) {
-        let left = self.0.store.get().vault_leftovers;
-        if left.is_empty() {
-            return;
-        }
-        let kept: Vec<String> = left
-            .into_iter()
-            .filter(|u| match self.0.opts.vault.delete(u) {
-                Ok(()) => false,
-                Err(e) => {
-                    tracing::warn!(error = %e, "token_not_deleted");
-                    true
-                }
-            })
-            .collect();
-        self.0.store.update(|s| s.vault_leftovers = kept);
+    /// The person allowed this pairing's agent to use a credential.
+    pub fn allow_credential(&self, id: &str) -> Result<(), String> {
+        let _lock = self.0.vaulting.lock().unwrap();
+        self.0.store.try_update(|s| {
+            if !s.link.as_ref().is_some_and(|l| l.agent.is_some()) {
+                return Err("This Mac is not paired.".to_string());
+            }
+            if !s.vault.iter().any(|e| e.id == id) {
+                return Err(GONE.to_string());
+            }
+            s.vault_asks.retain(|g| g != id);
+            if !s.vault_grants.iter().any(|g| g == id) {
+                s.vault_grants.push(id.to_string());
+            }
+            Ok(())
+        })?
     }
 
-    /// The tokens left in the Keychain by an earlier sign-out, tried again (at launch).
-    pub fn retry_left_tokens(&self) {
-        let lock = self.0.vaulting.lock().unwrap();
-        self.retry_leftovers(&lock);
+    /// The person took back (or declined) this pairing's agent's use of a credential.
+    pub fn disallow_credential(&self, id: &str) {
+        let _lock = self.0.vaulting.lock().unwrap();
+        self.0.store.update(|s| {
+            s.vault_grants.retain(|g| g != id);
+            s.vault_asks.retain(|g| g != id);
+        });
     }
 
     /// "Let Wysebee run programs on this Mac": off pauses. Pausing stops what runs now,
@@ -1222,7 +1207,9 @@ impl Agent {
         let approved: Vec<String> = state.allowed_names().into_iter().take(link::MAX_APPROVED).collect();
         let approved_skills: Vec<String> = state.allowed_skill_names().into_iter().take(link::MAX_APPROVED_SKILLS).collect();
         let folders: Vec<Value> = state.folders.iter().take(folders::MAX_FOLDERS).map(Folder::reported).collect();
-        json!({"paused": state.paused, "extension_version": self.0.opts.version, "browser": link::mac_name(&self.0.opts.mac_name), "approved": approved, "approved_skills": approved_skills, "folders": folders, "any_program": state.any_program, "screen_control": state.screen_control, "dev_access": state.dev_access, "android_dev": state.android_dev, "ios_dev": state.ios_dev})
+        // The vault's credentials, never a user or token: what the tools' settings may pick.
+        let credentials: Vec<Value> = state.vault.iter().map(|e| json!({"id": e.id, "name": e.name, "base_url": e.base_url, "auth": e.auth})).collect();
+        json!({"paused": state.paused, "extension_version": self.0.opts.version, "browser": link::mac_name(&self.0.opts.mac_name), "approved": approved, "approved_skills": approved_skills, "folders": folders, "credentials": credentials, "any_program": state.any_program, "screen_control": state.screen_control, "dev_access": state.dev_access, "android_dev": state.android_dev, "ios_dev": state.ios_dev})
     }
 
     /// One poll, and what it brought. Cut short and asked again when the status changes
@@ -1234,7 +1221,6 @@ impl Agent {
                 Ok(Some(secret)) => secret,
                 Ok(None) => {
                     self.forget(Some("This Mac's pairing key is no longer in the Keychain. Pair it again."));
-                    self.clean_vault().await;
                     return Step::Unpaired;
                 }
                 Err(e) => {
@@ -1256,7 +1242,6 @@ impl Agent {
                 return Step::Idle;
             }
             let step = self.took(&link, &secret, answer);
-            self.clean_vault().await;
             if matches!(step, Step::Paired { .. }) {
                 self.store_skills(link, secret);
             }
@@ -1640,24 +1625,46 @@ impl Agent {
     /// `rest_get` `{entry, path, query}`: one GET, with the token the vault keeps for `entry`,
     /// to `entry + path` only; no redirect followed; the token hidden from the answer (vault.rs).
     async fn rest_get(&self, args: &Value) -> Result<Value, String> {
-        let state = self.0.store.get();
-        if state.paused {
+        if self.0.store.get().paused {
             return Err(PAUSED.into());
         }
         let req = vault::request(args)?;
-        let missing = || format!("There is no API token for {} on this Mac. The person can add it in Wysebee Agent, on this Mac (API tokens).", req.entry);
         // Off the async workers: a locked Keychain may wait on the person, which no abort
-        // interrupts, and the link's loop (polling, Pause) must go on meanwhile. The entry and
-        // its token are read together, under the vault's lock: a token replaced meanwhile is
-        // not sent with the old one's user and kind.
-        let (me, name) = (self.clone(), req.entry.clone());
-        let read = tokio::task::spawn_blocking(move || {
+        // interrupts, and the link's loop (polling, Pause) must go on meanwhile. The credential,
+        // its grant and its token are read together, under the vault's lock: one replaced
+        // meanwhile is not sent with the other's user and kind. Err: why, and whether the person
+        // was newly asked to allow it.
+        let (me, id) = (self.clone(), req.credential.clone());
+        let read = tokio::task::spawn_blocking(move || -> Result<(vault::Entry, String), (String, bool)> {
             let _held = me.0.vaulting.lock().unwrap();
-            let entry = me.0.store.get().vault.into_iter().find(|e| e.base_url == name);
-            entry.map(|e| me.0.opts.vault.get(&e.base_url).map(|t| t.map(|t| (e, t)))).transpose().map(Option::flatten)
+            let state = me.0.store.get();
+            let missing = || (format!("There is no credential {id} in Wysebee Agent's vault on this Mac. The person can add one in Wysebee Agent, on this Mac (Vault), and pick it in the tool's settings in Wysebee."), false);
+            let entry = state.vault.into_iter().find(|e| e.id == id).ok_or_else(missing)?;
+            if !state.vault_grants.contains(&id) {
+                let new = me.0.store.update(|s| {
+                    let new = !s.vault_asks.contains(&id);
+                    if new {
+                        s.vault_asks.push(id.clone());
+                    }
+                    new
+                });
+                return Err((format!("Waiting for the person to allow '{}' ({}) on this Mac: Wysebee Agent asks them in its Vault tab. Try again once they have.", entry.name, entry.base_url), new));
+            }
+            let token = me.0.opts.vault.get(&id).map_err(|e| (e, false))?.ok_or_else(missing)?;
+            Ok((entry, token))
         });
-        let (entry, token) = read.await.unwrap_or_else(|e| Err(e.to_string()))?.ok_or_else(missing)?;
-        let url = vault::target(&req)?;
+        let (entry, token) = match read.await.unwrap_or_else(|e| Err((e.to_string(), false))) {
+            Ok(read) => read,
+            Err((why, asked)) => {
+                if asked {
+                    if let Some(hook) = self.0.attention.lock().unwrap().clone() {
+                        hook();
+                    }
+                }
+                return Err(why);
+            }
+        };
+        let url = vault::target(&entry.base_url, &req)?;
         tracing::info!("rest_get");
         vault::get(&self.0.rest, url, &entry, &token, &self.0.opts.version, self.0.opts.timing.time_limit).await
     }

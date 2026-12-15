@@ -181,20 +181,31 @@ async fn remove_folder(agent: State<'_, Agent>, id: String) -> Result<(), String
     agent.remove_folder(&id)
 }
 
-/// The REST API tools' vault: the token goes to the Keychain only, and is never sent back to
-/// the window.
+/// The Vault tab's commands: a token goes to the Keychain only, and is never sent back to the
+/// window. Off the async threads: the Keychain may wait on the person (an
+/// unlock prompt), and polling and Pause must go on meanwhile.
 #[tauri::command]
-async fn add_token(agent: State<'_, Agent>, base_url: String, auth: String, user: String, token: String) -> Result<String, String> {
-    // Off the async threads: the Keychain may wait on the person (an unlock prompt), and
-    // polling and Pause must go on meanwhile.
+async fn save_credential(agent: State<'_, Agent>, id: Option<String>, name: String, base_url: String, auth: String, user: String, token: String) -> Result<String, String> {
     let agent = agent.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || agent.add_token(&base_url, &auth, &user, &token)).await.unwrap_or_else(|e| Err(e.to_string()))
+    tauri::async_runtime::spawn_blocking(move || agent.save_credential(id.as_deref(), &name, &base_url, &auth, &user, &token)).await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
 #[tauri::command]
-async fn remove_token(agent: State<'_, Agent>, base_url: String) -> Result<(), String> {
+async fn remove_credential(agent: State<'_, Agent>, id: String) -> Result<(), String> {
     let agent = agent.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || agent.remove_token(&base_url)).await.unwrap_or_else(|e| Err(e.to_string()))
+    tauri::async_runtime::spawn_blocking(move || agent.remove_credential(&id)).await.unwrap_or_else(|e| Err(e.to_string()))
+}
+
+#[tauri::command]
+async fn allow_credential(agent: State<'_, Agent>, id: String) -> Result<(), String> {
+    let agent = agent.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || agent.allow_credential(&id)).await.unwrap_or_else(|e| Err(e.to_string()))
+}
+
+#[tauri::command]
+async fn disallow_credential(agent: State<'_, Agent>, id: String) -> Result<(), String> {
+    let agent = agent.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || agent.disallow_credential(&id)).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -302,7 +313,7 @@ fn main() {
         cloud_url: std::env::var(cloud::ENV).ok(),
         // The installed app's folder keeps `link-secret`; another folder has its own item.
         secrets: Arc::new(Keychain { account: secrets::keychain_account(&state_dir, &default_dir) }),
-        // The REST API tools' tokens: an item per base URL, beside the link's secret.
+        // The vault's tokens: an item per credential, beside the link's secret.
         vault: Arc::new(KeychainVault { prefix: secrets::vault_prefix(&state_dir, &default_dir) }),
         mac_name: mac_name(),
         version: agent_core::VERSION.into(),
@@ -327,7 +338,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_dialog::init())
         .manage(agent)
-        .invoke_handler(tauri::generate_handler![status, start_pairing, sign_in, reconnect, cancel_sign_in, cancel_pairing, allow, revoke, allow_skill, revoke_skill, show_skill_folder, choose_folder, add_folder, update_folder, remove_folder, add_token, remove_token, set_paused, set_any_program, set_screen_control, set_dev_access, set_android_dev, set_ios_dev, unpair, set_autostart, set_theme])
+        .invoke_handler(tauri::generate_handler![status, start_pairing, sign_in, reconnect, cancel_sign_in, cancel_pairing, allow, revoke, allow_skill, revoke_skill, show_skill_folder, choose_folder, add_folder, update_folder, remove_folder, save_credential, remove_credential, allow_credential, disallow_credential, set_paused, set_any_program, set_screen_control, set_dev_access, set_android_dev, set_ios_dev, unpair, set_autostart, set_theme])
         .setup(move |app| {
             // A menu bar app: no Dock icon, no app menu.
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);

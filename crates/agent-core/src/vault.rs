@@ -1,18 +1,23 @@
 //! The REST API tools' vault and their one op, `rest_get` (2026-12-15, the owner's call;
 //! `wysebee-cloud/docs/protocol/rest-api.md`, DESKTOP-5 and DESKTOP-7).
 //!
-//! The person types an API token here, in this app's window, for a **base URL** (a Jira or
-//! Confluence site, `https://api.bitbucket.org`, or one of their own APIs). The token goes
-//! **only into the Keychain** ([`crate::secrets::VaultSecrets`]); the state file keeps the
-//! entry's base URL, how the token is sent (`basic` with a user or email, or `bearer`) and the
-//! user — never the token. Wysebee Cloud and the AI app never see it: no op reads the vault, the
-//! poll does not report it, and what `rest_get` answers has the token hidden ([`hide`]).
+//! The person keeps **credentials** here, on this app's Vault tab (CLOUD-81's design, after
+//! review): each a name of theirs, a **base URL** (a Jira or Confluence site,
+//! `https://api.bitbucket.org`, or one of their own APIs), how the token is sent (`basic` with a
+//! user or email, or `bearer`) and the token. The token goes **only into the Keychain**
+//! ([`crate::secrets::VaultSecrets`], under the credential's [`Entry::id`]); the state file keeps
+//! the rest — never the token. The vault is the person's on this Mac: it needs no pairing and
+//! **outlives signing out**. A pairing's agent may use a credential only once the person allows
+//! it here (a grant, forgotten with the pairing). Wysebee Cloud and the AI app never see a token:
+//! no op reads the vault, the poll reports each credential's id, name, base URL and kind only,
+//! and what `rest_get` answers has the token hidden ([`hide`]).
 //!
-//! `rest_get` `{entry, path, query}` ([`Request`]): the entry named `entry` (refused if there
-//! is none), **one GET with no body** to `entry + path` with `query`, only when that URL's
-//! origin and path are the entry's own ([`target`]); the `Authorization` header built from the
-//! entry; **no redirect followed**; the answer `{status, body}`, the body cut at
-//! [`MAX_BODY_CHARS`] characters, the token and any `Authorization` value hidden from it.
+//! `rest_get` `{credential, path, query}` ([`Request`]): the credential with that id (refused if
+//! there is none, or if this pairing may not use it), **one GET with no body** to its base URL +
+//! `path` with `query`, only when that URL's origin and path are the base URL's own
+//! ([`target`]); the `Authorization` header built from the credential; **no redirect followed**;
+//! the answer `{status, body}`, the body cut at [`MAX_BODY_CHARS`] characters, the token and any
+//! `Authorization` value hidden from it.
 
 use std::sync::LazyLock;
 
@@ -22,8 +27,10 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-/// At most this many entries.
+/// At most this many credentials.
 pub const MAX_ENTRIES: usize = 20;
+/// A credential's name's longest, in characters.
+pub const MAX_NAME: usize = 60;
 /// A base URL's longest, in characters (Wysebee Cloud's).
 pub const MAX_URL: usize = 300;
 /// A path's longest, in characters (Wysebee Cloud's).
@@ -61,10 +68,14 @@ impl Auth {
     }
 }
 
-/// One entry as the state file keeps it: never its token, which is in the Keychain under
-/// the base URL.
+/// One credential as the state file keeps it: never its token, which is in the Keychain under
+/// its id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
+    /// Made here ([`new_id`]), never reused: what the cloud's settings and `rest_get` name.
+    pub id: String,
+    /// The person's name for it ("Acme Jira").
+    pub name: String,
     pub base_url: String,
     pub auth: Auth,
     /// Basic's user or email; empty for bearer.
@@ -93,6 +104,32 @@ pub fn canonical(text: &str) -> Result<String, String> {
         return Err(bad());
     }
     Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// A new credential's id: 16 random lowercase hex digits.
+pub fn new_id() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Checks a credential's id as a call names it: `[a-z0-9]{8,32}`.
+pub fn checked_id(id: &str) -> Result<&str, String> {
+    if (8..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        Ok(id)
+    } else {
+        Err("'credential' is the id of a credential in Wysebee Agent's vault, as the tool's settings name it.".into())
+    }
+}
+
+/// Checks a credential's name as typed: one line, 1 to [`MAX_NAME`] characters.
+pub fn checked_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err(format!("Give it a name of at most {MAX_NAME} characters, like Acme Jira."));
+    }
+    Ok(name.to_string())
 }
 
 /// Checks a token as typed: one line of printable characters, no spaces.
@@ -228,16 +265,15 @@ pub fn checked_path(path: &str) -> Result<&str, String> {
 /// One `rest_get`, as read from the call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
-    /// The entry's base URL, canonical.
-    pub entry: String,
+    /// The credential's id.
+    pub credential: String,
     pub path: String,
     pub query: Vec<(String, String)>,
 }
 
-/// Reads a `rest_get`'s arguments `{entry, path, query}`.
+/// Reads a `rest_get`'s arguments `{credential, path, query}`.
 pub fn request(args: &Value) -> Result<Request, String> {
-    let entry = args.get("entry").and_then(Value::as_str).ok_or("'entry' is the base URL whose token is used.")?;
-    let entry = canonical(entry)?;
+    let credential = checked_id(args.get("credential").and_then(Value::as_str).unwrap_or(""))?.to_string();
     let path = checked_path(args.get("path").and_then(Value::as_str).unwrap_or(""))?.to_string();
     let empty = Map::new();
     let query = match args.get("query") {
@@ -255,14 +291,14 @@ pub fn request(args: &Value) -> Result<Request, String> {
         };
         pairs.push((k.clone(), v));
     }
-    Ok(Request { entry, path, query: pairs })
+    Ok(Request { credential, path, query: pairs })
 }
 
-/// The URL a request goes to: `entry + path` with its query — only when its origin is the
-/// entry's and its path stays under the entry's.
-pub fn target(req: &Request) -> Result<Url, String> {
-    let base = Url::parse(&req.entry).map_err(|e| e.to_string())?;
-    let mut url = Url::parse(&format!("{}{}", req.entry, req.path)).map_err(|_| "path is not well formed.".to_string())?;
+/// The URL a request goes to: `base_url + path` with its query — only when its origin is the
+/// base URL's and its path stays under the base URL's.
+pub fn target(base_url: &str, req: &Request) -> Result<Url, String> {
+    let base = Url::parse(base_url).map_err(|e| e.to_string())?;
+    let mut url = Url::parse(&format!("{base_url}{}", req.path)).map_err(|_| "path is not well formed.".to_string())?;
     if !req.query.is_empty() {
         url.query_pairs_mut().extend_pairs(req.query.iter());
     }
@@ -388,13 +424,13 @@ mod tests {
         assert_eq!(Auth::parse("basic").unwrap(), Auth::Basic);
         assert_eq!(Auth::parse("bearer").unwrap(), Auth::Bearer);
         assert!(Auth::parse("digest").is_err());
-        let basic = Entry { base_url: "https://a.atlassian.net".into(), auth: Auth::Basic, user: "sam@example.com".into() };
+        let basic = Entry { id: "abcdefgh".into(), name: "Acme".into(), base_url: "https://a.atlassian.net".into(), auth: Auth::Basic, user: "sam@example.com".into() };
         assert_eq!(authorization(&basic, "t0k"), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("sam@example.com:t0k")));
         assert_eq!(authorization(&Entry { auth: Auth::Bearer, user: String::new(), ..basic.clone() }, "t0k"), "Bearer t0k");
-        // The state file keeps an entry as it is; an old one with no user is bearer's.
+        // The state file keeps a credential as it is; bearer's may have no user.
         let text = serde_json::to_string(&basic).unwrap();
-        assert_eq!(text, r#"{"base_url":"https://a.atlassian.net","auth":"basic","user":"sam@example.com"}"#);
-        assert_eq!(serde_json::from_str::<Entry>(r#"{"base_url":"https://x","auth":"bearer"}"#).unwrap().user, "");
+        assert_eq!(text, r#"{"id":"abcdefgh","name":"Acme","base_url":"https://a.atlassian.net","auth":"basic","user":"sam@example.com"}"#);
+        assert_eq!(serde_json::from_str::<Entry>(r#"{"id":"abcdefgh","name":"X","base_url":"https://x","auth":"bearer"}"#).unwrap().user, "");
     }
 
     #[test]
@@ -438,28 +474,37 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_read_and_its_url_stays_with_its_entry() {
-        let req = request(&json!({"entry": "https://Acme.atlassian.net/", "path": "/rest/api/3/search/jql", "query": {"jql": "project = ENG & x", "maxResults": 25, "all": true}})).unwrap();
-        assert_eq!(req.entry, "https://acme.atlassian.net");
-        let url = target(&req).unwrap();
+    fn a_request_is_read_and_its_url_stays_with_its_base_url() {
+        let req = request(&json!({"credential": "a1b2c3d4e5f60718", "path": "/rest/api/3/search/jql", "query": {"jql": "project = ENG & x", "maxResults": 25, "all": true}})).unwrap();
+        assert_eq!(req.credential, "a1b2c3d4e5f60718");
+        let url = target("https://acme.atlassian.net", &req).unwrap();
         assert_eq!(url.as_str(), "https://acme.atlassian.net/rest/api/3/search/jql?jql=project+%3D+ENG+%26+x&maxResults=25&all=true");
-        let plain = request(&json!({"entry": "https://api.example.com/v1", "path": "/items"})).unwrap();
-        assert_eq!((plain.query.len(), target(&plain).unwrap().as_str()), (0, "https://api.example.com/v1/items"));
-        assert_eq!(request(&json!({"entry": "https://api.example.com", "path": "/x", "query": null})).unwrap().query, vec![]);
-        assert!(request(&json!({"path": "/x"})).unwrap_err().contains("'entry'"));
-        assert!(request(&json!({"entry": "http://example.com", "path": "/x"})).is_err());
-        assert!(request(&json!({"entry": "https://example.com", "path": "/../x"})).is_err());
-        assert!(request(&json!({"entry": "https://example.com", "path": "/x", "query": [1]})).unwrap_err().contains("object"));
-        assert!(request(&json!({"entry": "https://example.com", "path": "/x", "query": {"a": {"b": 1}}})).unwrap_err().contains("'a'"));
-        // A path that would leave the entry's own, were it not refused before.
-        let odd = Request { entry: "https://api.example.com/v1".into(), path: "s/x".into(), query: vec![] };
-        assert_eq!(target(&odd).unwrap_err(), "path must stay under the base URL.");
-        let host = Request { entry: "https://api.example.com".into(), path: ".evil.example/x".into(), query: vec![] };
-        assert_eq!(target(&host).unwrap_err(), "path must stay under the base URL.");
-        let broken = Request { entry: "https://api.example.com".into(), path: ":99999/x".into(), query: vec![] };
-        assert_eq!(target(&broken).unwrap_err(), "path is not well formed.");
-        let no_base = Request { entry: "not a url".into(), path: "/x".into(), query: vec![] };
-        assert!(target(&no_base).is_err());
+        let plain = request(&json!({"credential": "abcdefgh", "path": "/items"})).unwrap();
+        assert_eq!((plain.query.len(), target("https://api.example.com/v1", &plain).unwrap().as_str()), (0, "https://api.example.com/v1/items"));
+        assert_eq!(request(&json!({"credential": "abcdefgh", "path": "/x", "query": null})).unwrap().query, vec![]);
+        for bad in [json!({"path": "/x"}), json!({"credential": "short", "path": "/x"}), json!({"credential": "UPPERCASE1", "path": "/x"}), json!({"credential": "a".repeat(33), "path": "/x"}), json!({"credential": "https://x.example", "path": "/x"})] {
+            assert!(request(&bad).unwrap_err().contains("'credential'"), "{bad}");
+        }
+        assert!(request(&json!({"credential": "abcdefgh", "path": "/../x"})).is_err());
+        assert!(request(&json!({"credential": "abcdefgh", "path": "/x", "query": [1]})).unwrap_err().contains("object"));
+        assert!(request(&json!({"credential": "abcdefgh", "path": "/x", "query": {"a": {"b": 1}}})).unwrap_err().contains("'a'"));
+        // A path that would leave the base URL's own, were it not refused before.
+        let req = |path: &str| Request { credential: "abcdefgh".into(), path: path.into(), query: vec![] };
+        assert_eq!(target("https://api.example.com/v1", &req("s/x")).unwrap_err(), "path must stay under the base URL.");
+        assert_eq!(target("https://api.example.com", &req(".evil.example/x")).unwrap_err(), "path must stay under the base URL.");
+        assert_eq!(target("https://api.example.com", &req(":99999/x")).unwrap_err(), "path is not well formed.");
+        assert!(target("not a url", &req("/x")).is_err());
+    }
+
+    #[test]
+    fn a_credential_has_a_random_id_and_a_name() {
+        let (a, b) = (new_id(), new_id());
+        assert!(a != b && checked_id(&a).is_ok() && a.len() == 16);
+        assert_eq!(checked_name("  Acme Jira ").unwrap(), "Acme Jira");
+        for bad in ["", "   ", "two\nlines"] {
+            assert!(checked_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(checked_name(&"n".repeat(MAX_NAME + 1)).is_err());
     }
 
     #[test]

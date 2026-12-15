@@ -1,6 +1,6 @@
 //! The login keychain: generic passwords, service [`KEYCHAIN_SERVICE`] — the link's secret
 //! (account [`super::keychain_account`]) and each REST API token (account
-//! [`super::vault_prefix`], a space, the base URL). An item this app makes is readable by this
+//! [`super::vault_prefix`], a space, the credential's id). An item this app makes is readable by this
 //! app (its code signature) alone; any other program asks the person first. **Not exercised by the tests** (they must not touch the real
 //! one), so this file is the only one outside the 100% line rule (`scripts/check.sh`).
 //! Keep it this small.

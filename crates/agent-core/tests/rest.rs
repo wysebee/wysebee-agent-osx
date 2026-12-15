@@ -1,7 +1,9 @@
-//! The REST API tools' vault and `rest_get` (`wysebee-cloud/docs/protocol/rest-api.md`): a token
-//! typed here goes to the Keychain only (a store in memory here), never to the state file, the
-//! poll or an answer; `rest_get` sends one GET to the entry's own base URL with it, follows no
-//! redirect, and hides it from what it answers. The REST API is a fake on 127.0.0.1.
+//! The REST API tools' vault and `rest_get` (`wysebee-cloud/docs/protocol/rest-api.md`): a
+//! credential's token typed here goes to the Keychain only (a store in memory here), never to the
+//! state file, the poll or an answer; the vault is the person's and outlives signing out; a
+//! pairing uses a credential only once the person allows it; `rest_get` sends one GET to the
+//! credential's own base URL with it, follows no redirect, and hides it from what it answers.
+//! The REST API is a fake on 127.0.0.1.
 
 mod common;
 
@@ -62,142 +64,168 @@ async fn ready(bench: &Bench, fake: &common::Fake) -> Agent {
     agent
 }
 
+/// A credential kept and allowed for the agent's pairing: its id.
+fn kept(agent: &Agent, base: &str, auth: &str, user: &str) -> String {
+    let id = agent.save_credential(None, "Test API", base, auth, user, TOKEN).unwrap();
+    agent.allow_credential(&id).unwrap();
+    id
+}
+
 fn body(answer: &Value) -> Value {
     serde_json::from_str(answer["result"]["body"].as_str().unwrap()).unwrap()
 }
 
 #[tokio::test]
-async fn a_token_is_kept_in_the_keychain_only_and_never_shown() {
+async fn a_credential_is_kept_in_the_keychain_only_never_shown_and_outlives_signing_out() {
     let (fake, bench) = (fake().await, Bench::new());
-    // Unpaired: no token can be added.
-    let lone = bench.agent(&fake);
-    assert_eq!(lone.add_token("https://acme.atlassian.net", "basic", "sam@example.com", TOKEN).unwrap_err(), "This Mac is not paired.");
-    drop(lone);
-    let agent = ready(&bench, &fake).await;
-    // Its base URL is kept in the one form the cloud's settings name it by.
-    assert_eq!(agent.add_token(" https://Acme.atlassian.net/ ", "basic", " sam@example.com ", &format!(" {TOKEN} ")).unwrap(), "https://acme.atlassian.net");
-    assert_eq!(bench.vault.get("https://acme.atlassian.net").unwrap().as_deref(), Some(TOKEN));
+    // Unpaired: the vault is the person's all the same.
+    let agent = bench.agent(&fake);
+    let id = agent.save_credential(None, " Acme Jira ", " https://Acme.atlassian.net/ ", "basic", " sam@example.com ", &format!(" {TOKEN} ")).unwrap();
+    assert!(agent_core::vault::checked_id(&id).is_ok());
+    assert_eq!(bench.vault.get(&id).unwrap().as_deref(), Some(TOKEN));
     let state = bench.state_text();
-    assert!(state.contains("\"vault\"") && state.contains("sam@example.com") && !state.contains(TOKEN), "{state}");
-    let status = serde_json::to_string(&agent.status()).unwrap();
-    assert!(status.contains(r#""tokens":[{"base_url":"https://acme.atlassian.net","auth":"basic","user":"sam@example.com"}]"#) && !status.contains(TOKEN), "{status}");
-    assert_eq!(agent.step().await, Step::Paired { calls: 0 });
-    assert!(!fake.last_status().to_string().contains("acme"), "the poll says nothing of the vault");
+    assert!(state.contains("Acme Jira") && state.contains("sam@example.com") && !state.contains(TOKEN), "{state}");
+    let status = serde_json::to_value(agent.status().credentials).unwrap();
+    assert_eq!(status, json!([{"id": id, "name": "Acme Jira", "base_url": "https://acme.atlassian.net", "auth": "basic", "user": "sam@example.com", "allowed": false, "asked": false}]));
+    // Allowing needs a pairing.
+    assert_eq!(agent.allow_credential(&id).unwrap_err(), "This Mac is not paired.");
 
-    // A second token for the same base URL replaces the first; bearer has no user.
-    agent.add_token("https://acme.atlassian.net", "bearer", "ignored", "new-token-1").unwrap();
-    assert_eq!(serde_json::to_value(&agent.status().tokens).unwrap(), json!([{"base_url": "https://acme.atlassian.net", "auth": "bearer", "user": ""}]));
-    assert_eq!(bench.vault.get("https://acme.atlassian.net").unwrap().as_deref(), Some("new-token-1"));
+    // Paired: the poll lists it — never its user or token — and it is not allowed yet.
+    pair(&agent, &fake).await;
+    assert_eq!(agent.step().await, Step::Paired { calls: 0 });
+    let polled = fake.last_status();
+    assert_eq!(polled["credentials"], json!([{"id": id, "name": "Acme Jira", "base_url": "https://acme.atlassian.net", "auth": "basic"}]));
+    assert!(!polled.to_string().contains("sam@") && !polled.to_string().contains(TOKEN));
+    agent.allow_credential(&id).unwrap();
+    agent.allow_credential(&id).unwrap();
+    assert!(agent.status().credentials[0].allowed);
+    assert_eq!(bench.state_text().matches(&format!("\"{id}\"")).count(), 2, "the credential and one grant");
+
+    // Replaced: same id, the new token, the grant gone (what it reaches may have changed).
+    assert_eq!(agent.save_credential(Some(&id), "Acme", "https://acme.atlassian.net", "bearer", "ignored", "new-token-1").unwrap(), id);
+    let c = &agent.status().credentials[0];
+    assert_eq!((c.name.as_str(), c.user.as_str(), c.allowed), ("Acme", "", false));
+    assert_eq!(bench.vault.get(&id).unwrap().as_deref(), Some("new-token-1"));
+    assert_eq!(agent.save_credential(Some("gone0000"), "X", "https://x.example", "bearer", "", "t").unwrap_err(), agent_core::agent::GONE);
+    assert_eq!(agent.allow_credential("gone0000").unwrap_err(), agent_core::agent::GONE);
 
     // What is not well formed is refused, and nothing is kept.
-    for (url, auth, user, token, said) in [
-        ("http://example.com", "bearer", "", "t", "https address"),
-        ("https://x.example/?q=1", "bearer", "", "t", "https address"),
-        ("https://x.example", "digest", "", "t", "'basic'"),
-        ("https://x.example", "basic", "", "t", "user or email"),
-        ("https://x.example", "bearer", "", "two words", "no spaces"),
-        ("https://x.example", "bearer", "", "", "no spaces"),
+    for (name, url, auth, user, token, said) in [
+        ("", "https://x.example", "bearer", "", "t", "name"),
+        ("X", "http://example.com", "bearer", "", "t", "https address"),
+        ("X", "https://x.example/?q=1", "bearer", "", "t", "https address"),
+        ("X", "https://x.example", "digest", "", "t", "'basic'"),
+        ("X", "https://x.example", "basic", "", "t", "user or email"),
+        ("X", "https://x.example", "bearer", "", "two words", "no spaces"),
+        ("X", "https://x.example", "bearer", "", "", "no spaces"),
     ] {
-        assert!(agent.add_token(url, auth, user, token).unwrap_err().contains(said), "{url} {auth} {user} {token}");
+        assert!(agent.save_credential(None, name, url, auth, user, token).unwrap_err().contains(said), "{name} {url} {auth} {user} {token}");
     }
-    assert_eq!(bench.vault.names(), vec!["https://acme.atlassian.net".to_string()]);
-    // At most twenty.
+    assert_eq!(bench.vault.names(), vec![id.clone()]);
+    // At most twenty; two for the same address are fine.
+    let mut ids = vec![id.clone()];
     for i in 1..20 {
-        agent.add_token(&format!("https://api{i}.example"), "bearer", "", "t").unwrap();
+        ids.push(agent.save_credential(None, &format!("API {i}"), "https://api.example", "bearer", "", "t").unwrap());
     }
-    assert!(agent.add_token("https://one-more.example", "bearer", "", "t").unwrap_err().contains("At most 20"));
-    agent.add_token("https://api1.example", "bearer", "", "t2").unwrap();
-    // The Keychain failing keeps nothing.
-    agent.remove_token("https://api1.example").unwrap();
+    assert!(agent.save_credential(None, "one more", "https://one-more.example", "bearer", "", "t").unwrap_err().contains("At most 20"));
+    // The Keychain failing keeps nothing, and removes nothing.
+    agent.remove_credential(&ids[19]).unwrap();
+    assert_eq!(agent.remove_credential(&ids[19]).unwrap_err(), agent_core::agent::GONE);
     bench.vault.fail_with(Some("The Keychain could not be written."));
-    assert_eq!(agent.add_token("https://api1.example", "bearer", "", "t").unwrap_err(), "The Keychain could not be written.");
-    assert_eq!(agent.remove_token("https://api2.example").unwrap_err(), "The Keychain could not be written.");
+    assert_eq!(agent.save_credential(None, "X", "https://x.example", "bearer", "", "t").unwrap_err(), "The Keychain could not be written.");
+    assert_eq!(agent.remove_credential(&ids[1]).unwrap_err(), "The Keychain could not be written.");
     bench.vault.fail_with(None);
-    assert!(!agent.status().tokens.iter().any(|t| t.base_url == "https://api1.example"));
-    assert_eq!(agent.remove_token("https://api1.example").unwrap_err(), "There is no token for https://api1.example here.");
-    assert_eq!(agent.status().tokens.len(), 19);
-
-    // Signing out forgets every token, in the Keychain too.
-    agent.unpair().await;
-    assert!(agent.status().tokens.is_empty() && bench.vault.names().is_empty());
-    assert!(!bench.state_text().contains("acme"));
-    // A Keychain that will not let go: the entries are forgotten all the same, and what it kept
-    // is remembered as left over — said in the window, and tried again until it is gone.
-    pair(&agent, &fake).await;
-    agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap();
-    agent.add_token("https://jira.example", "bearer", "", TOKEN).unwrap();
-    bench.vault.fail_with(Some("locked"));
-    agent.unpair().await;
-    let s = agent.status();
-    assert!(s.tokens.is_empty() && !bench.state_text().contains("\"auth\""));
-    assert_eq!(s.tokens_left, vec!["https://acme.atlassian.net", "https://jira.example"]);
-    assert_eq!(bench.vault.names().len(), 2, "still in the Keychain");
-    // Still failing at the next launch: still listed. A rest_get never uses one.
-    drop(agent);
-    let agent = bench.agent(&fake);
-    assert_eq!(agent.status().tokens_left.len(), 2);
-    bench.vault.fail_with(None);
-    pair(&agent, &fake).await;
-    let unused = call(&agent, &fake, "c1", "rest_get", json!({"entry": "https://jira.example", "path": "/x"})).await;
-    assert!(unused["error"].as_str().unwrap().starts_with("There is no API token for https://jira.example"));
-    // The next change to the vault tries again, and an address added anew is not taken away.
-    bench.vault.fail_with(Some("locked"));
-    assert_eq!(agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap_err(), "locked");
-    bench.vault.fail_with(None);
-    agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap();
-    assert!(agent.status().tokens_left.is_empty());
-    assert_eq!(bench.vault.names(), vec!["https://acme.atlassian.net".to_string()]);
-    // Settings that cannot be saved: the token is not kept with nothing to find it by — it is
-    // taken back out of the Keychain, and Add says so.
+    assert_eq!(agent.status().credentials.len(), 19);
+    // Settings that cannot be saved: a new token is taken back out of the Keychain; a
+    // replaced one stays listed as it was (and Save says so, to be tried again).
     use std::os::unix::fs::PermissionsExt;
     let dir = bench.state_dir();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let why = agent.add_token("https://wiki.example", "bearer", "", TOKEN).unwrap_err();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let why = agent.save_credential(None, "Wiki", "https://wiki.example", "bearer", "", TOKEN).unwrap_err();
     assert!(why.starts_with("Wysebee Agent could not save its settings"), "{why}");
-    assert_eq!(bench.vault.names(), vec!["https://acme.atlassian.net".to_string()]);
-    assert!(agent.status().tokens.iter().all(|t| t.base_url != "https://wiki.example"));
-    // And when the Keychain will not give it back either, it is left over (in memory at
-    // least), unused, and tried again.
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(bench.vault.names().len(), 19);
     bench.vault.fail_deletes(true);
-    assert!(agent.add_token("https://wiki.example", "bearer", "", TOKEN).is_err());
+    assert!(agent.save_credential(None, "Wiki", "https://wiki.example", "bearer", "", TOKEN).is_err());
     bench.vault.fail_deletes(false);
+    assert!(agent.save_credential(Some(&ids[1]), "API one", "https://api.example", "bearer", "", "t9").is_err());
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(agent.status().tokens_left, vec!["https://wiki.example"]);
-    agent.remove_token("https://acme.atlassian.net").unwrap();
-    agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap();
-    assert!(agent.status().tokens_left.is_empty());
-    assert_eq!(bench.vault.names(), vec!["https://acme.atlassian.net".to_string()]);
-    // Unpaired, the vault is closed: a token cannot be added, even one in a call on its way.
+    assert_eq!(agent.status().credentials.len(), 19);
+    assert_eq!(agent.status().credentials[1].name, "API 1", "listed as it was");
+
+    // Signing out keeps the vault, the Keychain's tokens too; the grants go.
+    agent.allow_credential(&id).unwrap();
     agent.unpair().await;
-    assert_eq!(agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap_err(), "This Mac is not paired.");
-    assert!(bench.vault.names().is_empty());
-    // At launch, what is left goes.
-    bench.vault.fail_with(Some("locked"));
-    pair(&agent, &fake).await;
-    agent.add_token("https://a.example", "bearer", "", "t").ok();
-    bench.vault.fail_with(None);
-    agent.add_token("https://a.example", "bearer", "", "t").unwrap();
-    bench.vault.fail_with(Some("locked"));
-    agent.unpair().await;
-    bench.vault.fail_with(None);
+    let s = agent.status();
+    assert_eq!(s.credentials.len(), 19);
+    assert!(s.credentials.iter().all(|c| !c.allowed && !c.asked));
+    assert_eq!(bench.vault.get(&id).unwrap().as_deref(), Some("new-token-1"));
+    // And still there at the next launch.
     drop(agent);
-    assert!(bench.agent(&fake).status().tokens_left.is_empty() && bench.vault.names().is_empty());
+    let agent = bench.agent(&fake);
+    assert_eq!(agent.status().credentials.len(), 19);
+    // Revoking what was never allowed is fine.
+    agent.disallow_credential(&id);
 }
 
 #[tokio::test]
-async fn rest_get_sends_one_get_with_the_token_to_its_entry_only() {
+async fn an_agent_uses_a_credential_only_once_the_person_allows_it() {
+    let (fake, bench) = (fake().await, Bench::new());
+    let (base, _) = api().await;
+    let agent = ready(&bench, &fake).await;
+    let looks = Arc::new(AtomicUsize::new(0));
+    agent.set_attention_hook(Some(Arc::new({
+        let looks = looks.clone();
+        move || {
+            looks.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    let id = agent.save_credential(None, "Acme Jira", &base, "bearer", "", TOKEN).unwrap();
+    let get = json!({"credential": id, "path": "/rest/api/2/issue/ENG-1"});
+    // Not allowed: refused, and the person is asked — once.
+    let waits = call(&agent, &fake, "c1", "rest_get", get.clone()).await;
+    assert_eq!(waits, json!({"ok": false, "error": format!("Waiting for the person to allow 'Acme Jira' ({base}) on this Mac: Wysebee Agent asks them in its Vault tab. Try again once they have.")}));
+    assert!(agent.status().credentials[0].asked);
+    fake.set(|c| c.results.clear());
+    call(&agent, &fake, "c2", "rest_get", get.clone()).await;
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
+    // Declined: asked again at the next call.
+    agent.disallow_credential(&id);
+    assert!(!agent.status().credentials[0].asked);
+    fake.set(|c| c.results.clear());
+    call(&agent, &fake, "c3", "rest_get", get.clone()).await;
+    assert_eq!(looks.load(Ordering::SeqCst), 2);
+    // Allowed: used.
+    agent.allow_credential(&id).unwrap();
+    assert!(!agent.status().credentials[0].asked);
+    let ok = call(&agent, &fake, "c4", "rest_get", get.clone()).await;
+    assert_eq!(body(&ok)["auth"], "bearer <token>");
+    // Revoked: refused again.
+    agent.disallow_credential(&id);
+    let revoked = call(&agent, &fake, "c5", "rest_get", get.clone()).await;
+    assert!(revoked["error"].as_str().unwrap().starts_with("Waiting for the person"));
+    // A new pairing is a new agent: allowed nothing.
+    agent.allow_credential(&id).unwrap();
+    agent.unpair().await;
+    pair(&agent, &fake).await;
+    let fresh = call(&agent, &fake, "c6", "rest_get", get.clone()).await;
+    assert!(fresh["error"].as_str().unwrap().starts_with("Waiting for the person"));
+    // Removed: there is none.
+    agent.remove_credential(&id).unwrap();
+    let gone = call(&agent, &fake, "c7", "rest_get", get).await;
+    assert!(gone["error"].as_str().unwrap().starts_with(&format!("There is no credential {id} in Wysebee Agent's vault")));
+}
+
+#[tokio::test]
+async fn rest_get_sends_one_get_with_the_token_to_its_base_url_only() {
     let (fake, bench) = (fake().await, Bench::new());
     let (base, elsewhere) = api().await;
     let agent = ready(&bench, &fake).await;
-    let get = |path: &str, query: Value| json!({"entry": base, "path": path, "query": query});
+    // No credential, no request.
+    let none = call(&agent, &fake, "c1", "rest_get", json!({"credential": "a1b2c3d4", "path": "/x"})).await;
+    assert_eq!(none, json!({"ok": false, "error": "There is no credential a1b2c3d4 in Wysebee Agent's vault on this Mac. The person can add one in Wysebee Agent, on this Mac (Vault), and pick it in the tool's settings in Wysebee."}));
 
-    // No entry, no request.
-    let none = call(&agent, &fake, "c1", "rest_get", get("/rest/api/2/issue/ENG-1", json!({}))).await;
-    assert_eq!(none, json!({"ok": false, "error": format!("There is no API token for {base} on this Mac. The person can add it in Wysebee Agent, on this Mac (API tokens).")}));
-
-    agent.add_token(&base, "basic", "sam@example.com", TOKEN).unwrap();
+    let id = kept(&agent, &base, "basic", "sam@example.com");
+    let get = |path: &str, query: Value| json!({"credential": id, "path": path, "query": query});
     let ok = call(&agent, &fake, "c2", "rest_get", get("/rest/api/2/issue/ENG-1", json!({"fields": "summary,status", "n": 5}))).await;
     assert_eq!(ok["ok"], true, "{ok}");
     assert_eq!(ok["result"]["status"], 200);
@@ -205,7 +233,8 @@ async fn rest_get_sends_one_get_with_the_token_to_its_entry_only() {
     assert!(!ok.to_string().contains(TOKEN));
 
     // Bearer.
-    agent.add_token(&base, "bearer", "", TOKEN).unwrap();
+    let id = kept(&agent, &base, "bearer", "");
+    let get = |path: &str, query: Value| json!({"credential": id, "path": path, "query": query});
     let bearer = call(&agent, &fake, "c3", "rest_get", get("/rest/api/2/issue/ENG-2", Value::Null)).await;
     assert_eq!(body(&bearer)["auth"], "bearer <token>");
 
@@ -228,24 +257,25 @@ async fn rest_get_sends_one_get_with_the_token_to_its_entry_only() {
     let huge = call(&agent, &fake, "c8", "rest_get", get("/huge", json!({}))).await;
     assert_eq!(huge["result"]["body"].as_str().unwrap().chars().count(), 200_000 + "\n…[truncated at 200000 characters]".chars().count());
 
-    // What would leave the entry is refused before anything is sent.
+    // What would leave the base URL is refused before anything is sent.
     for path in ["/../elsewhere", "/%2e%2e/elsewhere", "//evil.example/x", "/x?y=1", "elsewhere"] {
         let refused = call(&agent, &fake, "c9", "rest_get", get(path, json!({}))).await;
         assert_eq!(refused["ok"], false, "{path}");
         fake.set(|c| c.results.clear());
     }
     assert_eq!(elsewhere.load(Ordering::SeqCst), 0);
-    // Another entry's URL, or none at all, is not this one's.
-    let other = call(&agent, &fake, "c10", "rest_get", json!({"entry": "https://other.example", "path": "/x"})).await;
-    assert!(other["error"].as_str().unwrap().starts_with("There is no API token for https://other.example"));
+    // A base URL instead of a credential, or none at all.
+    let other = call(&agent, &fake, "c10", "rest_get", json!({"credential": base, "path": "/x"})).await;
+    assert!(other["error"].as_str().unwrap().contains("'credential'"), "{other}");
     let bad = call(&agent, &fake, "c11", "rest_get", json!({"path": "/x"})).await;
     assert_eq!(bad["ok"], false);
 
     // A token the Keychain no longer has, or cannot give.
-    bench.vault.delete(&base).unwrap();
+    bench.vault.delete(&id).unwrap();
     let gone = call(&agent, &fake, "c12", "rest_get", get("/rest/api/2/issue/ENG-1", json!({}))).await;
-    assert!(gone["error"].as_str().unwrap().starts_with("There is no API token for"));
-    agent.add_token(&base, "bearer", "", TOKEN).unwrap();
+    assert!(gone["error"].as_str().unwrap().starts_with("There is no credential"));
+    agent.save_credential(Some(&id), "Test API", &base, "bearer", "", TOKEN).unwrap();
+    agent.allow_credential(&id).unwrap();
     bench.vault.fail_with(Some("The Keychain could not be read: locked"));
     let locked = call(&agent, &fake, "c13", "rest_get", get("/rest/api/2/issue/ENG-1", json!({}))).await;
     assert_eq!(locked, json!({"ok": false, "error": "The Keychain could not be read: locked"}));
@@ -266,16 +296,16 @@ async fn a_request_that_fails_or_takes_too_long_says_so_without_the_token() {
     *bench.browser.cloud.lock().unwrap() = Some(fake.cloud.clone());
     let agent = Agent::open(bench.options(Some(&fake.url), timing));
     pair(&agent, &fake).await;
-    agent.add_token(&base, "bearer", "", TOKEN).unwrap();
-    let slow = call(&agent, &fake, "c1", "rest_get", json!({"entry": base, "path": "/slow"})).await;
+    let id = kept(&agent, &base, "bearer", "");
+    let slow = call(&agent, &fake, "c1", "rest_get", json!({"credential": id, "path": "/slow"})).await;
     let said = slow["error"].as_str().unwrap();
     assert!(said.starts_with(&format!("The request to {base} failed: ")) && !said.contains(TOKEN), "{said}");
     // Nothing listens there.
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
     drop(closed);
-    agent.add_token(&dead, "bearer", "", TOKEN).unwrap();
-    let down = call(&agent, &fake, "c2", "rest_get", json!({"entry": dead, "path": "/x"})).await;
+    let id = kept(&agent, &dead, "bearer", "");
+    let down = call(&agent, &fake, "c2", "rest_get", json!({"credential": id, "path": "/x"})).await;
     assert!(down["error"].as_str().unwrap().starts_with(&format!("The request to {dead} failed: ")), "{down}");
 }
 
@@ -325,45 +355,35 @@ async fn no_folder_tool_or_program_the_ai_names_reaches_the_keychains_or_the_app
 }
 
 #[tokio::test]
-async fn signing_out_waits_on_no_keychain_and_a_token_added_meanwhile_does_not_stay() {
+async fn signing_out_waits_on_no_keychain_and_touches_no_credential() {
     let (fake, bench) = (fake().await, Bench::new());
     let agent = ready(&bench, &fake).await;
-    // A token being added waits on the Keychain (an unlock prompt), holding the vault, on the
-    // window's own thread.
+    // A credential being saved waits on the Keychain (an unlock prompt), holding the vault, on
+    // the window's own thread.
     let release = bench.vault.hold_next();
     let adding = std::thread::spawn({
         let agent = agent.clone();
-        move || agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN)
+        move || agent.save_credential(None, "Acme", "https://acme.atlassian.net", "bearer", "", TOKEN)
     });
     common::until("the Keychain waits", || bench.vault.waiting()).await;
-    // Signing out does not wait for it: the pairing is forgotten at once, on this runtime's one
-    // thread, with nothing to delete yet.
+    // Signing out does not wait for it, on this runtime's one thread.
     let signing_out = tokio::spawn({
         let agent = agent.clone();
         async move { agent.unpair().await }
     });
     tokio::time::timeout(Duration::from_secs(5), signing_out).await.unwrap().unwrap();
     assert_eq!(agent.status().state, "unpaired");
-    assert!(bench.vault.waiting(), "signed out while the Keychain still waits");
-    // The Keychain lets go: the token being added is not kept, the pairing being gone.
+    // The Keychain lets go: the credential is kept — the vault is the person's — allowed to no one.
     release.send(()).unwrap();
-    assert_eq!(adding.join().unwrap().unwrap_err(), "This Mac is not paired.");
-    assert!(bench.vault.names().is_empty() && agent.status().tokens.is_empty() && agent.status().tokens_left.is_empty());
-
-    // With a token kept: its deletion waits on the Keychain, on a blocking thread — this
-    // runtime's one thread goes on meanwhile (it runs `until`), and the sign-out ends after.
+    let id = adding.join().unwrap().unwrap();
+    assert_eq!(bench.vault.names(), vec![id.clone()]);
+    let c = &agent.status().credentials[0];
+    assert!(c.id == id && !c.allowed);
+    // A Keychain that would fail is never asked by signing out.
     pair(&agent, &fake).await;
-    agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap();
-    let release = bench.vault.hold_next();
-    let signing_out = tokio::spawn({
-        let agent = agent.clone();
-        async move { agent.unpair().await }
-    });
-    common::until("the Keychain waits", || bench.vault.waiting()).await;
-    assert_eq!(agent.status().state, "unpaired");
-    assert_eq!(agent.status().tokens_left, vec!["https://acme.atlassian.net"]);
-    assert!(!signing_out.is_finished());
-    release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), signing_out).await.unwrap().unwrap();
-    assert!(bench.vault.names().is_empty() && agent.status().tokens_left.is_empty());
+    agent.allow_credential(&id).unwrap();
+    bench.vault.fail_with(Some("locked"));
+    agent.unpair().await;
+    bench.vault.fail_with(None);
+    assert_eq!(bench.vault.names(), vec![id]);
 }

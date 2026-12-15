@@ -27,15 +27,13 @@
         <button id="tab-tools" type="button" role="tab" data-tab="tools">Tools</button>
         <button id="tab-programs" type="button" role="tab" data-tab="programs">Programs <span id="waiting-count" class="count" hidden></span></button>
         <button id="tab-folders" type="button" role="tab" data-tab="folders">Folders</button>
-        <button id="tab-tokens" type="button" role="tab" data-tab="tokens">API tokens</button>
+        <button id="tab-vault" type="button" role="tab" data-tab="vault">Vault <span id="asks-count" class="count" hidden></span></button>
         <button id="tab-settings" type="button" role="tab" data-tab="settings">Settings</button>
       </nav>
 
       <!-- Account: signing in while unpaired, the code while waiting (a server without a
            sign-in the app can do), the agent and the link once paired, and signing out. -->
       <div id="panel-account" class="panel" role="tabpanel" aria-labelledby="tab-account" hidden>
-        <!-- API tokens the Keychain kept when they were forgotten (signing out): tried again. -->
-        <p id="tokens-left" class="banner warn" hidden></p>
         <!-- Not paired: sign in, naming this Mac's agent (2026-12-09: no code to type). -->
         <section id="unpaired" hidden>
           <p id="note" class="banner" hidden></p>
@@ -177,33 +175,35 @@
         </form>
       </div>
 
-      <!-- The REST API tools' vault (2026-12-15): tokens kept in the Keychain, never shown again. -->
-      <div id="panel-tokens" class="panel" role="tabpanel" aria-labelledby="tab-tokens" hidden>
-        <p class="muted">The agent's REST API, Jira, Confluence and Bitbucket tools read with these tokens. Each is kept in this Mac's Keychain, under the address it is for: Wysebee, the AI app and the agent's other tools never see it, and it is not shown here again.</p>
-        <p id="tokens-left-here" class="banner warn" hidden></p>
-        <p id="no-tokens" class="muted" hidden>None yet.</p>
-        <ul id="tokens"></ul>
-        <div id="token-add-row" class="row">
-          <button id="token-add" type="button" class="primary">Add a token…</button>
+      <!-- The vault (CLOUD-81): the person's credentials, each token kept in the Keychain and never
+           shown again; kept through signing out. The paired agent uses one only once allowed. -->
+      <div id="panel-vault" class="panel" role="tabpanel" aria-labelledby="tab-vault" hidden>
+        <p class="muted">The agent's REST API, Jira, Confluence and Bitbucket tools read with these credentials, picked in each tool's settings in Wysebee. Each token is kept in this Mac's Keychain: Wysebee, the AI app and the agent's other tools never see it, and it is not shown here again. Wysebee sees a credential's name and address only. The vault stays when you sign out; a new sign-in's agent is allowed none until you allow it here.</p>
+        <p id="no-credentials" class="muted" hidden>None yet.</p>
+        <ul id="credentials"></ul>
+        <div id="credential-add-row" class="row">
+          <button id="credential-add" type="button" class="primary">Add a credential…</button>
         </div>
-        <form id="token-form" class="card" hidden autocomplete="off">
-          <label for="token-url">Address</label>
-          <input id="token-url" type="url" maxlength="300" autocomplete="off" spellcheck="false" placeholder="https://your-team.atlassian.net">
-          <div class="muted">Jira or Confluence: your site. Bitbucket: https://api.bitbucket.org. Your own API: its base URL, as set in Wysebee.</div>
+        <form id="credential-form" class="card" hidden autocomplete="off">
+          <label for="credential-name">Name</label>
+          <input id="credential-name" type="text" maxlength="60" autocomplete="off" spellcheck="false" placeholder="Acme Jira">
+          <label for="credential-url">Address</label>
+          <input id="credential-url" type="url" maxlength="300" autocomplete="off" spellcheck="false" placeholder="https://your-team.atlassian.net">
+          <div class="muted">Jira or Confluence: your site. Bitbucket: https://api.bitbucket.org. Your own API: its base URL.</div>
           <label>Sent as</label>
           <div class="row">
-            <label class="inline"><input type="radio" name="token-auth" value="basic" checked> Email and token (Atlassian)</label>
-            <label class="inline"><input type="radio" name="token-auth" value="bearer"> Bearer token</label>
+            <label class="inline"><input type="radio" name="credential-auth" value="basic" checked> Email and token (Atlassian)</label>
+            <label class="inline"><input type="radio" name="credential-auth" value="bearer"> Bearer token</label>
           </div>
-          <div id="token-user-row">
-            <label for="token-user">Email or user name</label>
-            <input id="token-user" type="text" maxlength="254" autocomplete="off" spellcheck="false">
+          <div id="credential-user-row">
+            <label for="credential-user">Email or user name</label>
+            <input id="credential-user" type="text" maxlength="254" autocomplete="off" spellcheck="false">
           </div>
-          <label for="token-secret">Token</label>
-          <input id="token-secret" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false">
+          <label for="credential-secret">Token</label>
+          <input id="credential-secret" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false">
           <div class="row actions">
-            <button id="token-save" type="submit" class="primary">Save to the Keychain</button>
-            <button id="token-cancel" type="button">Cancel</button>
+            <button id="credential-save" type="submit" class="primary">Save to the Keychain</button>
+            <button id="credential-cancel" type="button">Cancel</button>
           </div>
         </form>
       </div>
