@@ -324,9 +324,6 @@ struct Runtime {
     taken: Option<TakenStatus>,
     signing_in: bool,
     code_only: bool,
-    /// The pairing is being forgotten: a call handed out meanwhile is not started (it would
-    /// outlive the sign-out, which stopped those running before).
-    closing: bool,
 }
 
 type Hook = Arc<dyn Fn() + Send + Sync>;
@@ -405,7 +402,7 @@ impl Agent {
             opts,
             store,
             client: Client::new(),
-            rt: Mutex::new(Runtime { secret: None, connected: false, refused: None, note: None, running: HashMap::new(), seen_waiting, storing: false, again: false, download_errors: HashMap::new(), offer: None, taken: None, signing_in: false, code_only: false, closing: false }),
+            rt: Mutex::new(Runtime { secret: None, connected: false, refused: None, note: None, running: HashMap::new(), seen_waiting, storing: false, again: false, download_errors: HashMap::new(), offer: None, taken: None, signing_in: false, code_only: false }),
             kick: Notify::new(),
             pairing: tokio::sync::Mutex::new(()),
             skilling: tokio::sync::Mutex::new(()),
@@ -553,31 +550,26 @@ impl Agent {
 
     /// The pairing is over here: the link, the programs, their approvals and the secret
     /// go, and whatever runs is stopped.
+    ///
+    /// Nothing here waits on the Keychain's tokens: they are listed as left over, and
+    /// [`Agent::clean_vault`] (which each caller awaits) deletes them off the async workers.
     fn forget(&self, note: Option<&str>) {
-        // What runs is stopped first, and nothing new starts until this is done: a call holding
-        // a token must not send it while the Keychain below waits on the person.
-        {
-            let mut rt = self.0.rt.lock().unwrap();
-            rt.closing = true;
-            for (_, running) in rt.running.drain() {
-                running.abort();
-            }
-        }
-        self.0.jobs.stop_all();
-        // The tokens go with the pairing (a new pairing is a new agent); one the Keychain keeps
-        // is remembered as left over, and tried again.
-        let lock = self.0.vaulting.lock().unwrap();
-        let left: Vec<String> = self.0.store.get().vault.into_iter().map(|e| e.base_url).collect();
+        // The link first, its tokens listed to go with it (a new pairing is a new agent) — in
+        // one change, so a token being added sees the pairing gone ([`Agent::add_token`]).
         self.0.store.update(|s| {
-            s.forget_link();
-            for u in left {
-                if !s.vault_leftovers.contains(&u) {
-                    s.vault_leftovers.push(u);
+            for e in std::mem::take(&mut s.vault) {
+                if !s.vault_leftovers.contains(&e.base_url) {
+                    s.vault_leftovers.push(e.base_url);
                 }
             }
+            s.forget_link();
         });
-        self.retry_leftovers(&lock);
-        drop(lock);
+        // Then what runs is stopped: a call handed out by a poll still on its way finds the
+        // link gone and does not start ([`Agent::start_call`]).
+        for (_, running) in self.0.rt.lock().unwrap().running.drain() {
+            running.abort();
+        }
+        self.0.jobs.stop_all();
         // The skills' copies go with the pairing, the person's own files in them too.
         for dir in [self.skills_dir(), self.cache_dir()] {
             if let Err(e) = std::fs::remove_dir_all(&dir) {
@@ -595,7 +587,16 @@ impl Agent {
         rt.note = note.map(str::to_string);
         rt.seen_waiting.clear();
         rt.download_errors.clear();
-        rt.closing = false;
+    }
+
+    /// The tokens a sign-out left over, deleted from the Keychain on a blocking thread: it may
+    /// wait on the person (an unlock prompt), and the async workers — polling, Pause — must not.
+    async fn clean_vault(&self) {
+        if self.0.store.get().vault_leftovers.is_empty() {
+            return;
+        }
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.retry_left_tokens()).await.unwrap_or_default();
     }
 
     /// Start pairing as a new agent called `typed`: make the secret, ask the cloud for a
@@ -831,6 +832,7 @@ impl Agent {
         if let Some(link) = self.0.store.get().link.filter(|l| l.agent.is_none()) {
             self.tell_unpaired(&link).await;
             self.forget(None);
+            self.clean_vault().await;
             self.0.kick.notify_one();
         }
     }
@@ -841,6 +843,7 @@ impl Agent {
         if let Some(link) = self.0.store.get().link {
             let told = self.tell_unpaired(&link).await;
             self.forget((!told).then_some("Wysebee Cloud could not be told. Unpair this Mac in Wysebee too, under Devices."));
+            self.clean_vault().await;
             // Signed out: the next sign-in asks for the person again.
             self.0.store.update(|s| s.signed_out = true);
             tracing::info!(told, "unpaired_here");
@@ -1083,14 +1086,20 @@ impl Agent {
         }
         self.0.opts.vault.set(&base_url, token)?;
         let entry = vault::Entry { base_url: base_url.clone(), auth, user };
+        // Kept only if still paired, checked in the same change: a sign-out while the Keychain
+        // waited has forgotten the pairing, and the token must not come back after it.
         let saved = self.0.store.try_update(|s| {
+            if !s.link.as_ref().is_some_and(|l| l.agent.is_some()) {
+                return Err("This Mac is not paired.".to_string());
+            }
             s.vault_leftovers.retain(|u| *u != entry.base_url);
             match s.vault.iter_mut().find(|e| e.base_url == entry.base_url) {
                 Some(e) => *e = entry,
                 None => s.vault.push(entry),
             }
+            Ok(())
         });
-        if let Err(why) = saved {
+        if let Err(why) = saved.and_then(|kept| kept) {
             // Not kept where a sign-out would find it: taken back out of the Keychain (an entry
             // it replaced goes too: its token was overwritten), or else left over.
             let kept = self.0.opts.vault.delete(&base_url).is_err();
@@ -1225,6 +1234,7 @@ impl Agent {
                 Ok(Some(secret)) => secret,
                 Ok(None) => {
                     self.forget(Some("This Mac's pairing key is no longer in the Keychain. Pair it again."));
+                    self.clean_vault().await;
                     return Step::Unpaired;
                 }
                 Err(e) => {
@@ -1246,6 +1256,7 @@ impl Agent {
                 return Step::Idle;
             }
             let step = self.took(&link, &secret, answer);
+            self.clean_vault().await;
             if matches!(step, Step::Paired { .. }) {
                 self.store_skills(link, secret);
             }
@@ -1338,10 +1349,9 @@ impl Agent {
         let id = call.id.clone();
         // Held across the spawn: the task takes itself off the list only once it is on it.
         let mut rt = self.0.rt.lock().unwrap();
-        if rt.closing {
-            tracing::info!(call = %id, "call_dropped_signing_out");
-            return;
-        }
+        // Signed out since the poll that handed it out (after `step` looked): not started, as
+        // the sign-out's stop has passed. Under `rt`, which that stop takes after the link goes.
+        if self.0.store.get().link.map(|l| l.id) != Some(link.id.clone()) { return; }
         let task = tokio::spawn(async move {
             let body = match me.perform(&call.op, &call.args).await {
                 Ok(result) => json!({"ok": true, "result": result}),

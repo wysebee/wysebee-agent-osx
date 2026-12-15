@@ -324,34 +324,46 @@ async fn no_folder_tool_or_program_the_ai_names_reaches_the_keychains_or_the_app
     assert_eq!(fine["result"]["stdout"], "ran\n");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_call_starts_while_signing_out_waits_on_the_vault() {
+#[tokio::test]
+async fn signing_out_waits_on_no_keychain_and_a_token_added_meanwhile_does_not_stay() {
     let (fake, bench) = (fake().await, Bench::new());
     let agent = ready(&bench, &fake).await;
-    // A token being added waits on the Keychain (an unlock prompt), holding the vault...
+    // A token being added waits on the Keychain (an unlock prompt), holding the vault, on the
+    // window's own thread.
     let release = bench.vault.hold_next();
     let adding = std::thread::spawn({
         let agent = agent.clone();
         move || agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN)
     });
     common::until("the Keychain waits", || bench.vault.waiting()).await;
-    // ...so signing out waits for it, the pairing not yet forgotten — and the cloud, not told
-    // (it failed), still hands out a call. Each on its own thread, as the window runs them.
-    fake.set(|c| c.delete_status = 500);
-    let signing_out = std::thread::spawn({
+    // Signing out does not wait for it: the pairing is forgotten at once, on this runtime's one
+    // thread, with nothing to delete yet.
+    let signing_out = tokio::spawn({
         let agent = agent.clone();
-        move || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(agent.unpair())
+        async move { agent.unpair().await }
     });
-    common::until("the cloud was asked", || fake.get(|c| c.deletes) == 1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // The call handed out meanwhile is not started: nothing would stop it after.
-    fake.call("late", "rest_get", json!({"entry": "https://acme.atlassian.net", "path": "/x"}));
-    assert_eq!(agent.step().await, Step::Paired { calls: 1 });
-    assert_eq!(agent.running(), 0);
+    tokio::time::timeout(Duration::from_secs(5), signing_out).await.unwrap().unwrap();
+    assert_eq!(agent.status().state, "unpaired");
+    assert!(bench.vault.waiting(), "signed out while the Keychain still waits");
+    // The Keychain lets go: the token being added is not kept, the pairing being gone.
     release.send(()).unwrap();
-    adding.join().unwrap().unwrap();
-    signing_out.join().unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(fake.get(|c| !c.results.contains_key("late")), "the late call never ran");
-    assert!(bench.vault.names().is_empty() && agent.status().tokens.is_empty());
+    assert_eq!(adding.join().unwrap().unwrap_err(), "This Mac is not paired.");
+    assert!(bench.vault.names().is_empty() && agent.status().tokens.is_empty() && agent.status().tokens_left.is_empty());
+
+    // With a token kept: its deletion waits on the Keychain, on a blocking thread — this
+    // runtime's one thread goes on meanwhile (it runs `until`), and the sign-out ends after.
+    pair(&agent, &fake).await;
+    agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap();
+    let release = bench.vault.hold_next();
+    let signing_out = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.unpair().await }
+    });
+    common::until("the Keychain waits", || bench.vault.waiting()).await;
+    assert_eq!(agent.status().state, "unpaired");
+    assert_eq!(agent.status().tokens_left, vec!["https://acme.atlassian.net"]);
+    assert!(!signing_out.is_finished());
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), signing_out).await.unwrap().unwrap();
+    assert!(bench.vault.names().is_empty() && agent.status().tokens_left.is_empty());
 }
