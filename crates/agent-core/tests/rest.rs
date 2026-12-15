@@ -121,13 +121,47 @@ async fn a_token_is_kept_in_the_keychain_only_and_never_shown() {
     agent.unpair().await;
     assert!(agent.status().tokens.is_empty() && bench.vault.names().is_empty());
     assert!(!bench.state_text().contains("acme"));
-    // A Keychain that will not let go: the entries are forgotten all the same.
+    // A Keychain that will not let go: the entries are forgotten all the same, and what it kept
+    // is remembered as left over — said in the window, and tried again until it is gone.
     pair(&agent, &fake).await;
     agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap();
+    agent.add_token("https://jira.example", "bearer", "", TOKEN).unwrap();
+    bench.vault.fail_with(Some("locked"));
+    agent.unpair().await;
+    let s = agent.status();
+    assert!(s.tokens.is_empty() && !bench.state_text().contains("\"auth\""));
+    assert_eq!(s.tokens_left, vec!["https://acme.atlassian.net", "https://jira.example"]);
+    assert_eq!(bench.vault.names().len(), 2, "still in the Keychain");
+    // Still failing at the next launch: still listed. A rest_get never uses one.
+    drop(agent);
+    let agent = bench.agent(&fake);
+    assert_eq!(agent.status().tokens_left.len(), 2);
+    bench.vault.fail_with(None);
+    pair(&agent, &fake).await;
+    let unused = call(&agent, &fake, "c1", "rest_get", json!({"entry": "https://jira.example", "path": "/x"})).await;
+    assert!(unused["error"].as_str().unwrap().starts_with("There is no API token for https://jira.example"));
+    // The next change to the vault tries again, and an address added anew is not taken away.
+    bench.vault.fail_with(Some("locked"));
+    assert_eq!(agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap_err(), "locked");
+    bench.vault.fail_with(None);
+    agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap();
+    assert!(agent.status().tokens_left.is_empty());
+    assert_eq!(bench.vault.names(), vec!["https://acme.atlassian.net".to_string()]);
+    // Unpaired, the vault is closed: a token cannot be added, even one in a call on its way.
+    agent.unpair().await;
+    assert_eq!(agent.add_token("https://acme.atlassian.net", "bearer", "", TOKEN).unwrap_err(), "This Mac is not paired.");
+    assert!(bench.vault.names().is_empty());
+    // At launch, what is left goes.
+    bench.vault.fail_with(Some("locked"));
+    pair(&agent, &fake).await;
+    agent.add_token("https://a.example", "bearer", "", "t").ok();
+    bench.vault.fail_with(None);
+    agent.add_token("https://a.example", "bearer", "", "t").unwrap();
     bench.vault.fail_with(Some("locked"));
     agent.unpair().await;
     bench.vault.fail_with(None);
-    assert!(agent.status().tokens.is_empty() && !bench.state_text().contains("acme"));
+    drop(agent);
+    assert!(bench.agent(&fake).status().tokens_left.is_empty() && bench.vault.names().is_empty());
 }
 
 #[tokio::test]

@@ -47,13 +47,16 @@ pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<Strin
     None
 }
 
-/// `path` with its `.` and `..` read, and through links as far as it exists.
+/// `path` as the system reads it: through links as far as it exists, each `..` taken after
+/// the links before it are followed (`docs/jump/..` is the folder `jump` leads to's parent,
+/// not `docs`).
 fn resolved(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for c in path.components() {
         match c {
             // (A `.` inside a path is dropped by `components` already.)
             Component::ParentDir => {
+                plain = plain.canonicalize().unwrap_or(plain);
                 plain.pop();
             }
             other => plain.push(other),
@@ -151,6 +154,8 @@ mod tests {
         std::fs::create_dir_all(&keys).unwrap();
         std::fs::create_dir_all(home.join("docs")).unwrap();
         std::os::unix::fs::symlink(&keys, home.join("docs/keys")).unwrap();
+        std::fs::create_dir_all(keys.join("sub")).unwrap();
+        std::os::unix::fs::symlink(keys.join("sub"), home.join("docs/jump")).unwrap();
         let fences = vec![keys.clone(), PathBuf::from("/Library/Keychains")];
         let says = |args: &[&str]| reaches(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &home, &fences);
         for bad in [
@@ -161,6 +166,9 @@ mod tests {
             vec![keys.to_str().unwrap()],
             vec!["docs/../Library/./Keychains/x"],
             vec!["docs/keys/login.keychain-db"],
+            // `..` after a link is the link's target's parent, not `docs`.
+            vec!["docs/jump/../login.keychain-db"],
+            vec!["--in=docs/jump/../../Keychains/x"],
             vec!["/Library/Keychains/System.keychain"],
             vec!["/../Library/Keychains"],
         ] {

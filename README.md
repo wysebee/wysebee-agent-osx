@@ -67,7 +67,9 @@ tokens**, click **Add a token…**, give the address it is for (a Jira or Conflu
 `https://your-team.atlassian.net`; `https://api.bitbucket.org`; your own API's base URL, as set
 in Wysebee), how it is sent (**Email and token**, Atlassian's; or **Bearer token**) and paste
 the token. It goes into the Keychain and is not shown again: **Replace…** types a new one,
-**Remove…** takes it out. They are forgotten when you sign out. The tools only read: each call is
+**Remove…** takes it out. They are forgotten when you sign out; one the Keychain will not delete
+then is listed (in the Account tab too), unused, and tried again each time the app starts or a
+token changes. The tools only read: each call is
 one GET, to that address only.
 
 ### What else Wysebee may do here (Settings)
@@ -138,11 +140,13 @@ in Wysebee needs the matching tool too (its Tools tab).
   body**, only to a URL whose origin is the address's and whose path stays under it (a path with
   `..`, `//`, `\`, `?`, `#`, a space or a control character is refused, encoded ones too), and
   **no redirect is followed**. What it answers, `{status, body}` (the body cut at 200,000
-  characters), has the token and any `Authorization` value hidden; Wysebee Cloud hides them again.
+  characters), has the token and any `Authorization` value hidden — as written, escaped in JSON,
+  percent-encoded, and in a JSON body's decoded strings — and Wysebee Cloud hides them again.
+  Adding, removing and signing out change the vault one at a time.
   The Keychain item is this app's: another program asks you before it reads it. No folder tool
   reaches `~/Library/Keychains`, `/Library/Keychains` or this app's state folder, even in a folder
   you picked (your home folder, say), and Run any program refuses a program whose arguments name
-  them. Screen control is the exception: an agent that can work this Mac's screen can do what you
+  them, read as the system would (through links, each `..` after the link before it). Screen control is the exception: an agent that can work this Mac's screen can do what you
   can.
 - **The link's secret** (32 random bytes) is made here and kept in the macOS Keychain
   (service `com.wysebee.agent.osx`); the cloud keeps only its SHA-256. It is sent only to

@@ -437,6 +437,12 @@ function draw(s) {
     $('unpair-confirm').hidden = true;
     $('unpair-row').hidden = false;
   }
+  const left = s.tokens_left || [];
+  const leftText = left.length ? `The Keychain has not let go of ${left.length === 1 ? 'the token' : 'the tokens'} for ${left.join(', ')}: no tool uses ${left.length === 1 ? 'it' : 'them'}, and Wysebee Agent tries again each time it starts or a token changes. You can also delete ${left.length === 1 ? 'it' : 'them'} in Keychain Access (com.wysebee.agent.osx).` : '';
+  for (const id of ['tokens-left', 'tokens-left-here']) {
+    $(id).textContent = leftText;
+    $(id).hidden = !left.length;
+  }
   $('autostart').checked = !!s.autostart;
   drawTools(s);
 

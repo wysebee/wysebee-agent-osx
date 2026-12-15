@@ -190,6 +190,11 @@ pub struct State {
     /// tokens with them.
     #[serde(default)]
     pub vault: Vec<crate::vault::Entry>,
+    /// The base URLs whose token the Keychain would not delete when they were forgotten: no
+    /// tool uses them; each is tried again until it is gone (`Agent::retry_leftovers`), and the
+    /// window says so meanwhile. Kept through unpairing.
+    #[serde(default)]
+    pub vault_leftovers: Vec<String>,
 }
 
 impl State {

@@ -241,6 +241,8 @@ pub struct Status {
     pub folders: Vec<FolderStatus>,
     /// The REST API tools' vault: what each token is for, never the token.
     pub tokens: Vec<TokenStatus>,
+    /// Base URLs whose token the Keychain has not let go of yet (tried again).
+    pub tokens_left: Vec<String>,
     /// How many programs and skills wait for the person's Allow.
     pub waiting: usize,
     /// The skills' files are being downloaded now.
@@ -342,6 +344,9 @@ struct Inner {
     jobs: crate::dev::Jobs,
     /// The REST API tools' HTTP client: no redirect followed.
     rest: reqwest::Client,
+    /// One change to the vault at a time, signing out's too: a token added while the pairing
+    /// is forgotten must not come back after it.
+    vaulting: Mutex<()>,
     /// Stops a sign-in waiting for the person's browser.
     stop_sign_in: Notify,
 }
@@ -393,7 +398,7 @@ impl Agent {
     pub fn open(opts: Options) -> Agent {
         let store = Store::open(&opts.state_dir);
         let seen_waiting = waiting_keys(&store.get());
-        Agent(Arc::new(Inner {
+        let agent = Agent(Arc::new(Inner {
             opts,
             store,
             client: Client::new(),
@@ -404,8 +409,12 @@ impl Agent {
             attention: Mutex::new(None),
             jobs: crate::dev::Jobs::default(),
             rest: vault::client(),
+            vaulting: Mutex::new(()),
             stop_sign_in: Notify::new(),
-        }))
+        }));
+        // Tokens an earlier sign-out could not take out of the Keychain: tried again.
+        agent.retry_left_tokens();
+        agent
     }
 
     /// Called when a program starts waiting for the person's Allow (the shell shows the
@@ -472,6 +481,7 @@ impl Agent {
             storing: rt.storing,
             programs,
             skills,
+            tokens_left: state.vault_leftovers.clone(),
             tokens: state.vault.iter().map(|e| TokenStatus { base_url: e.base_url.clone(), auth: e.auth, user: e.user.clone() }).collect(),
             folders: state.folders.iter().enumerate().map(|(i, f)| FolderStatus { id: f.id.clone(), number: i + 1, name: f.name.clone(), path: f.path.display().to_string(), mode: f.mode, description: f.description.clone(), present: f.path.is_dir() }).collect(),
             cloud_url,
@@ -541,13 +551,20 @@ impl Agent {
     /// The pairing is over here: the link, the programs, their approvals and the secret
     /// go, and whatever runs is stopped.
     fn forget(&self, note: Option<&str>) {
-        // The tokens go with the pairing: a new pairing is a new agent.
-        for e in self.0.store.get().vault {
-            if let Err(e) = self.0.opts.vault.delete(&e.base_url) {
-                tracing::warn!(error = %e, "token_not_deleted");
+        // The tokens go with the pairing (a new pairing is a new agent); one the Keychain keeps
+        // is remembered as left over, and tried again.
+        let lock = self.0.vaulting.lock().unwrap();
+        let left: Vec<String> = self.0.store.get().vault.into_iter().map(|e| e.base_url).collect();
+        self.0.store.update(|s| {
+            s.forget_link();
+            for u in left {
+                if !s.vault_leftovers.contains(&u) {
+                    s.vault_leftovers.push(u);
+                }
             }
-        }
-        self.0.store.update(|s| s.forget_link());
+        });
+        self.retry_leftovers(&lock);
+        drop(lock);
         self.0.jobs.stop_all();
         // The skills' copies go with the pairing, the person's own files in them too.
         for dir in [self.skills_dir(), self.cache_dir()] {
@@ -1041,36 +1058,71 @@ impl Agent {
     /// `basic` (with `user`, an email or user name) or `bearer`. The token goes into the
     /// Keychain only; one already kept for that base URL is replaced.
     pub fn add_token(&self, base_url: &str, auth: &str, user: &str, token: &str) -> Result<String, String> {
-        if !self.0.store.get().link.is_some_and(|l| l.agent.is_some()) {
-            return Err("This Mac is not paired.".into());
-        }
         let base_url = vault::canonical(base_url)?;
         let auth = vault::Auth::parse(auth)?;
         let user = vault::checked_user(auth, user)?;
         let token = vault::checked_token(token)?;
+        let lock = self.0.vaulting.lock().unwrap();
+        self.retry_leftovers(&lock);
         let state = self.0.store.get();
+        if !state.link.is_some_and(|l| l.agent.is_some()) {
+            return Err("This Mac is not paired.".into());
+        }
         if !state.vault.iter().any(|e| e.base_url == base_url) && state.vault.len() >= vault::MAX_ENTRIES {
             return Err(format!("At most {} tokens: remove one first.", vault::MAX_ENTRIES));
         }
         self.0.opts.vault.set(&base_url, token)?;
         let entry = vault::Entry { base_url: base_url.clone(), auth, user };
-        self.0.store.update(|s| match s.vault.iter_mut().find(|e| e.base_url == entry.base_url) {
-            Some(e) => *e = entry,
-            None => s.vault.push(entry),
+        self.0.store.update(|s| {
+            s.vault_leftovers.retain(|u| *u != entry.base_url);
+            match s.vault.iter_mut().find(|e| e.base_url == entry.base_url) {
+                Some(e) => *e = entry,
+                None => s.vault.push(entry),
+            }
         });
+        drop(lock);
         tracing::info!("token_added");
         Ok(base_url)
     }
 
     /// The person removed the token for `base_url`: the tools that use it say there is none.
     pub fn remove_token(&self, base_url: &str) -> Result<(), String> {
+        let lock = self.0.vaulting.lock().unwrap();
+        self.retry_leftovers(&lock);
         if !self.0.store.get().vault.iter().any(|e| e.base_url == base_url) {
             return Err(format!("There is no token for {base_url} here."));
         }
         self.0.opts.vault.delete(base_url)?;
         self.0.store.update(|s| s.vault.retain(|e| e.base_url != base_url));
+        drop(lock);
         tracing::info!("token_removed");
         Ok(())
+    }
+
+    /// Tries again to delete the tokens the Keychain kept when they were forgotten; those it
+    /// still keeps stay listed. Under the vault's lock (`_held`).
+    fn retry_leftovers(&self, _held: &std::sync::MutexGuard<'_, ()>) {
+        let left = self.0.store.get().vault_leftovers;
+        if left.is_empty() {
+            return;
+        }
+        let kept: Vec<String> = left
+            .into_iter()
+            .filter(|u| match self.0.opts.vault.delete(u) {
+                Ok(()) => false,
+                Err(e) => {
+                    tracing::warn!(error = %e, "token_not_deleted");
+                    true
+                }
+            })
+            .collect();
+        self.0.store.update(|s| s.vault_leftovers = kept);
+    }
+
+    /// The tokens left in the Keychain by an earlier sign-out, tried again (at launch).
+    pub fn retry_left_tokens(&self) {
+        let lock = self.0.vaulting.lock().unwrap();
+        self.retry_leftovers(&lock);
     }
 
     /// "Let Wysebee run programs on this Mac": off pauses. Pausing stops what runs now,

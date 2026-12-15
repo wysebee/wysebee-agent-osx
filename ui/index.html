@@ -34,6 +34,8 @@
       <!-- Account: signing in while unpaired, the code while waiting (a server without a
            sign-in the app can do), the agent and the link once paired, and signing out. -->
       <div id="panel-account" class="panel" role="tabpanel" aria-labelledby="tab-account" hidden>
+        <!-- API tokens the Keychain kept when they were forgotten (signing out): tried again. -->
+        <p id="tokens-left" class="banner warn" hidden></p>
         <!-- Not paired: sign in, naming this Mac's agent (2026-12-09: no code to type). -->
         <section id="unpaired" hidden>
           <p id="note" class="banner" hidden></p>
@@ -178,6 +180,7 @@
       <!-- The REST API tools' vault (2026-12-15): tokens kept in the Keychain, never shown again. -->
       <div id="panel-tokens" class="panel" role="tabpanel" aria-labelledby="tab-tokens" hidden>
         <p class="muted">The agent's REST API, Jira, Confluence and Bitbucket tools read with these tokens. Each is kept in this Mac's Keychain, under the address it is for: Wysebee, the AI app and the agent's other tools never see it, and it is not shown here again.</p>
+        <p id="tokens-left-here" class="banner warn" hidden></p>
         <p id="no-tokens" class="muted" hidden>None yet.</p>
         <ul id="tokens"></ul>
         <div id="token-add-row" class="row">
