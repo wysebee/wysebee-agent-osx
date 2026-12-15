@@ -58,6 +58,11 @@ pub fn reaches(argv: &[String], home: &Path, fences: &[PathBuf]) -> Option<Strin
         if arg.starts_with('-') && !arg.starts_with("--") {
             words.extend(arg.get(2..).map(str::to_string));
         }
+        // What a program reads from a file it is given as `@file` (curl's `-d`, `--data-binary`)
+        // or `<file` (curl's `-F name=<file`).
+        for w in words.clone() {
+            words.extend(w.strip_prefix(['@', '<']).map(str::to_string));
+        }
         for w in words.clone() {
             if let Some(rest) = w.get(..5).filter(|p| p.eq_ignore_ascii_case("file:")).map(|_| &w[5..]) {
                 // file:///p, file://host/p, file:/p
@@ -216,6 +221,7 @@ mod tests {
         let state = home.join("state/state.json");
         std::fs::create_dir_all(home.join("state")).unwrap();
         let with_state = vec![keys.clone(), home.join("state")];
+        std::os::unix::fs::symlink(&home, home.join("lib")).unwrap();
         let says_state = |args: &[&str]| reaches(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &home, &with_state);
         for bad in [
             format!("-o{}", state.display()),
@@ -226,6 +232,11 @@ mod tests {
             "x=%7E%2FLibrary%2FKeychains%2Flogin".to_string(),
             "-Odocs/jump/../x".to_string(),
             "~/docs/jump/../x".to_string(),
+            // curl reads the file after `@` or `<`, through links.
+            "--data-binary=@lib/state/state.json".to_string(),
+            "@lib/state/state.json".to_string(),
+            "-d@lib/state/state.json".to_string(),
+            "f=<lib/state/state.json".to_string(),
             "file:docs/jump/../x".to_string(),
         ] {
             assert!(says_state(&[&bad]).is_some(), "{bad}");
@@ -238,7 +249,7 @@ mod tests {
         std::os::unix::fs::symlink(home.join("docs/b"), home.join("docs/a")).unwrap();
         std::os::unix::fs::symlink(home.join("docs/a"), home.join("docs/b")).unwrap();
         assert!(says(&["docs/a/x"]).is_some());
-        for ok in [vec![], vec!["-la", "Library"], vec!["~"], vec!["docs/report.txt"], vec!["Library/KeychainsBackup"], vec!["--name="], vec!["/tmp/x"], vec!["-o", "out.txt"], vec!["file:///tmp/x"], vec!["file:/tmp/x"], vec!["~/docs/x"], vec!["-"]] {
+        for ok in [vec![], vec!["-la", "Library"], vec!["~"], vec!["docs/report.txt"], vec!["Library/KeychainsBackup"], vec!["--name="], vec!["/tmp/x"], vec!["-o", "out.txt"], vec!["file:///tmp/x"], vec!["file:/tmp/x"], vec!["~/docs/x"], vec!["-"], vec!["-d@body.json"], vec!["@"]] {
             assert_eq!(says(&ok), None, "{ok:?}");
         }
         assert_eq!(resolved(Path::new("relative/../x"), 0), Some(PathBuf::from("x")), "a path with no root");

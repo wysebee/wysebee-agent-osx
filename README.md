@@ -148,8 +148,8 @@ in Wysebee needs the matching tool too (its Tools tab).
   reaches `~/Library/Keychains`, `/Library/Keychains` or this app's state folder, even in a folder
   you picked (your home folder, say), and Run any program refuses a program whose arguments name
   them, read as the system would (through links, a link to what is not there yet too, each `..`
-  after the link before it), attached to a short flag (`-o…`), as a `file:` URL or
-  percent-encoded. A safeguard, not a sandbox: a script the AI runs can open any path itself;
+  after the link before it), attached to a short flag (`-o…`), as a `file:` URL, a file
+  given as `@file` or `<file`, or percent-encoded. A safeguard, not a sandbox: a script the AI runs can open any path itself;
   the tokens are kept by the Keychain, which asks before another program reads one. The folder
   tools refuse a link to what is not there. Screen control is the exception: an agent that can work this Mac's screen can do what you
   can.

@@ -310,14 +310,54 @@ pub async fn get(client: &reqwest::Client, url: Url, entry: &Entry, token: &str,
             None => break,
         }
     }
+    Ok(json!({"status": status, "body": body(bytes, &secrets)}))
+}
+
+/// What is sent of a body read as `bytes`: the secrets hidden, then — when the read stopped at
+/// [`MAX_BODY_BYTES`] — the end dropped where a secret cut short there could have begun (a
+/// piece of one is not hidden: it does not match), then cut at [`MAX_BODY_CHARS`] characters.
+fn body(mut bytes: Vec<u8>, secrets: &[&str]) -> String {
+    let stopped = bytes.len() >= MAX_BODY_BYTES;
     bytes.truncate(MAX_BODY_BYTES);
-    let body = cut(hide(&String::from_utf8_lossy(&bytes), &secrets));
-    Ok(json!({"status": status, "body": body}))
+    let mut text = hide(&String::from_utf8_lossy(&bytes), secrets);
+    if stopped {
+        // A character is written in at most 12 bytes (`%hh` × 4, or two `\uhhhh`).
+        let room = 12 * secrets.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+        let mut at = text.len().saturating_sub(room);
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        text.truncate(at);
+        text.push_str(&format!("\n…[cut where the {MAX_BODY_BYTES}-byte limit was reached]"));
+    }
+    cut(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_cut_short_by_the_byte_limit_leaves_nothing_of_it() {
+        let token = "custom_opaque_secret_12345";
+        // 4-byte characters up to the limit, the token straddling it.
+        let mut bytes = "😀".repeat((MAX_BODY_BYTES - 6) / 4).into_bytes();
+        bytes.extend_from_slice(b"xx");
+        bytes.extend_from_slice(token.as_bytes());
+        let out = body(bytes, &[token]);
+        assert!(!out.contains("custom") && !out.contains("😀x"), "{}", &out[out.len() - 80..]);
+        assert!(out.ends_with("😀\n…[cut where the 800000-byte limit was reached]"));
+        // Of a short read nothing is dropped; ASCII stopped at the limit: its end, then a note.
+        assert_eq!(body(b"ok custom_opaque_secret_12345".to_vec(), &[token]), "ok [hidden]");
+        let mut ascii = vec![b'a'; MAX_BODY_BYTES - 3];
+        ascii.extend_from_slice(b"cus");
+        let out = body(ascii, &[token, ""]);
+        assert!(!out.contains("cus") && out.starts_with("aaa"));
+        // Text with no character boundary where the drop starts.
+        let mut odd = vec![b'a'];
+        odd.extend("é".repeat(MAX_BODY_BYTES / 2).into_bytes());
+        assert!(body(odd, &["abc"]).starts_with("aé"));
+    }
 
     #[test]
     fn a_base_url_has_one_form_or_is_refused() {

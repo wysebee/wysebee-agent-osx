@@ -1611,7 +1611,10 @@ impl Agent {
         let req = vault::request(args)?;
         let missing = || format!("There is no API token for {} on this Mac. The person can add it in Wysebee Agent, on this Mac (API tokens).", req.entry);
         let entry = state.vault.iter().find(|e| e.base_url == req.entry).ok_or_else(missing)?.clone();
-        let token = self.0.opts.vault.get(&entry.base_url)?.ok_or_else(missing)?;
+        // Off the async workers: a locked Keychain may wait on the person, which no abort
+        // interrupts, and the link's loop (polling, Pause) must go on meanwhile.
+        let (vault, name) = (self.0.opts.vault.clone(), entry.base_url.clone());
+        let token = tokio::task::spawn_blocking(move || vault.get(&name)).await.unwrap_or_else(|e| Err(e.to_string()))?.ok_or_else(missing)?;
         let url = vault::target(&req)?;
         tracing::info!("rest_get");
         vault::get(&self.0.rest, url, &entry, &token, &self.0.opts.version, self.0.opts.timing.time_limit).await
