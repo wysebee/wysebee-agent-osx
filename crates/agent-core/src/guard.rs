@@ -115,7 +115,7 @@ const MAX_LINKS: usize = 40;
 /// is not there too (a program writing there would create its target) — so each `..` is taken
 /// from where the links before it lead. None when the links cannot be followed (a loop, too
 /// many, one that cannot be read).
-fn resolved(path: &Path, links: usize) -> Option<PathBuf> {
+pub(crate) fn resolved(path: &Path, links: usize) -> Option<PathBuf> {
     if links > MAX_LINKS {
         return None;
     }

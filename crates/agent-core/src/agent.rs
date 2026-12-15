@@ -1641,10 +1641,12 @@ impl Agent {
     }
 
     /// What no folder tool or program the AI names may reach: the Keychains folders (the
-    /// person's and the Mac's) and this app's state folder — each resolved, when it is there.
+    /// person's and the Mac's) and this app's state folder — each resolved through links, a
+    /// part not there yet too (a home reached through a link, with no Keychains folder yet, is
+    /// fenced where it really is). One whose links cannot be followed stays as written.
     pub fn fences(&self) -> Vec<PathBuf> {
         let o = &self.0.opts;
-        [o.home.join("Library/Keychains"), PathBuf::from("/Library/Keychains"), o.state_dir.clone()].into_iter().map(|p| p.canonicalize().unwrap_or(p)).collect()
+        [o.home.join("Library/Keychains"), PathBuf::from("/Library/Keychains"), o.state_dir.clone()].into_iter().map(|p| crate::guard::resolved(&p, 0).unwrap_or(p)).collect()
     }
 
     /// How many calls run now.

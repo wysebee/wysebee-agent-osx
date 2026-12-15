@@ -185,12 +185,16 @@ async fn remove_folder(agent: State<'_, Agent>, id: String) -> Result<(), String
 /// the window.
 #[tauri::command]
 async fn add_token(agent: State<'_, Agent>, base_url: String, auth: String, user: String, token: String) -> Result<String, String> {
-    agent.add_token(&base_url, &auth, &user, &token)
+    // Off the async threads: the Keychain may wait on the person (an unlock prompt), and
+    // polling and Pause must go on meanwhile.
+    let agent = agent.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || agent.add_token(&base_url, &auth, &user, &token)).await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
 #[tauri::command]
 async fn remove_token(agent: State<'_, Agent>, base_url: String) -> Result<(), String> {
-    agent.remove_token(&base_url)
+    let agent = agent.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || agent.remove_token(&base_url)).await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
 #[tauri::command]

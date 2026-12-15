@@ -297,6 +297,21 @@ async fn no_folder_tool_or_program_the_ai_names_reaches_the_keychains_or_the_app
     assert_eq!(state, json!({"ok": false, "error": agent_core::folders::FENCED}));
     assert!(agent.fences().iter().any(|f| f.ends_with("Library/Keychains")));
 
+    // A home reached through a link, with no Keychains folder yet: fenced where it really is.
+    let real = bench.dir.path().canonicalize().unwrap().join("real-home");
+    std::fs::create_dir_all(&real).unwrap();
+    let alias = bench.dir.path().join("alias-home");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let mut opts = bench.options(Some(&fake.url), Bench::timing());
+    opts.home = alias;
+    let linked = agent_core::Agent::open(opts);
+    assert!(linked.fences().contains(&real.join("Library/Keychains")), "{:?}", linked.fences());
+    let fences = linked.fences();
+    let picked = [agent_core::folders::Folder { id: "f".into(), name: "home".into(), path: real.clone(), mode: agent_core::folders::Mode::Write, description: String::new() }];
+    let wrote = agent_core::folders::call(&picked, &fences, "folder_write", Some("f"), &json!({"path": "Library/Keychains/new.txt", "content": "x"}));
+    assert_eq!(wrote.unwrap_err(), agent_core::folders::FENCED);
+    assert!(!real.join("Library/Keychains").exists());
+
     // Run any program: an argument naming them refuses the program.
     bench.script("cat", "echo ran");
     agent.set_any_program(true);
