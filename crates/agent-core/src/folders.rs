@@ -175,9 +175,13 @@ pub fn truncate(text: String) -> String {
 /// What a folder tool answers for a path inside a fence.
 pub const FENCED: &str = "That is where this Mac keeps its keychains or Wysebee Agent's own files: no folder tool reaches it.";
 
-/// Whether `path` (resolved) is in one of `fences` (resolved too).
+/// Whether `path` (resolved) is in one of `fences` (resolved too): compared part by part
+/// without case, as macOS' disks are (`Library/keychains` is the Keychains folder; one not
+/// there yet keeps the case it was written in).
 fn fenced(path: &Path, fences: &[PathBuf]) -> bool {
-    fences.iter().any(|f| path.starts_with(f))
+    let lower = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    let path = lower(path);
+    fences.iter().any(|f| path.starts_with(&lower(f)))
 }
 
 pub fn resolve(root: &Path, rel: &str, must_exist: bool, fences: &[PathBuf]) -> Result<PathBuf, String> {
@@ -693,6 +697,20 @@ mod tests {
         let inside = vec![folder("keys", &keys, Mode::Read)];
         assert!(call(&inside, &fences, FIND, None, &json!({"query": "notes"})).unwrap()["text"].as_str().unwrap().contains("\"files\":[]"));
         assert_eq!(call(&inside, &fences, LIST, Some("keys"), &json!({})).unwrap_err(), FENCED);
+        // In another case, whether the fence is there yet or not.
+        assert_eq!(run(WRITE, Some("out"), json!({"path": "library/KEYCHAINS/new", "content": "x"})).unwrap_err(), FENCED);
+        let other = dir.path().canonicalize().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let missing = vec![other.join("Library/Keychains")];
+        let picked = vec![folder("other", &other, Mode::Write)];
+        assert_eq!(call(&picked, &missing, WRITE, Some("other"), &json!({"path": "Library/keychains/new.txt", "content": "x"})).unwrap_err(), FENCED);
+        assert!(!other.join("Library").exists());
+        std::fs::create_dir_all(other.join("library/keychains")).unwrap();
+        std::fs::write(other.join("library/keychains/notes-in-case.txt"), "x").unwrap();
+        std::fs::write(other.join("notes-beside.txt"), "x").unwrap();
+        let found = call(&picked, &missing, FIND, None, &json!({"query": "notes"})).unwrap()["text"].as_str().unwrap().to_string();
+        assert!(found.contains("notes-beside") && !found.contains("notes-in-case"), "{found}");
+        assert!(!fenced(Path::new("/a/Library/KeychainsBackup"), &[PathBuf::from("/a/Library/Keychains")]), "a whole part only");
     }
 
     #[test]
