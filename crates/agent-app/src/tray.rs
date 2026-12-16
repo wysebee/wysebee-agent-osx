@@ -45,8 +45,7 @@ pub fn install(app: &AppHandle, agent: Agent) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&open, &pause, &PredefinedMenuItem::separator(app)?, &quit])?;
     let clicked = agent.clone();
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(Image::from_bytes(TEMPLATE)?)
-        .icon_as_template(true)
+        .icon_templated(Image::from_bytes(TEMPLATE)?)
         .tooltip(tooltip(first.state, first.paused, first.waiting))
         .menu(&menu)
         .show_menu_on_left_click(true)
