@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Run Wysebee Agent from source, against a Wysebee Cloud of your choice, for development.
+# Run Wysebee Agent from source, against Wysebee Cloud or a cloud on this Mac, for development.
 #
 #   ./scripts/run_dev.sh                    # Wysebee Cloud (https://app.wysebee.com)
-#   ./scripts/run_dev.sh --url <address>    # any other cloud (https://, or http:// to this computer)
+#   ./scripts/run_dev.sh --local-selfhost   # the self-hosted cloud on this Mac (http://localhost:8001)
+#   ./scripts/run_dev.sh --local-dev        # the cloud's development server (http://localhost:8000)
 #   ./scripts/run_dev.sh --fresh            # forget this cloud's dev state first (unpaired, no folders)
 #   ./scripts/run_dev.sh --release          # a release build
-#   ./scripts/run_dev.sh --headless "Dev agent"   # no window: the headless example
 #
 # Pair with a Wysebee that talks to the same cloud.
 #
 # Each cloud keeps its own state folder, apart from an installed copy:
-#   ~/Library/Application Support/Wysebee Agent Dev/<prod|custom>/
+#   ~/Library/Application Support/Wysebee Agent Dev/<prod|local-selfhost|local-dev>/
 # (WYSEBEE_AGENT_STATE_DIR overrides it). One instance runs per state folder, so this can
 # run beside the installed app. The log goes to this terminal.
 #
@@ -27,16 +27,15 @@ ENV_NAME="prod"
 URL="https://app.wysebee.com"
 FRESH=0
 PROFILE_ARGS=()
-HEADLESS=""
 
 usage() { sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --url) URL="${2:?--url needs an address}"; ENV_NAME="custom"; shift 2 ;;
+    --local-selfhost) URL="http://localhost:8001"; ENV_NAME="local-selfhost"; shift ;;
+    --local-dev) URL="http://localhost:8000"; ENV_NAME="local-dev"; shift ;;
     --fresh) FRESH=1; shift ;;
     --release) PROFILE_ARGS=(--release); shift ;;
-    --headless) HEADLESS="${2:?--headless needs an agent name}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -57,7 +56,4 @@ echo "Cloud:  $WYSEBEE_CLOUD_URL"
 echo "State:  $WYSEBEE_AGENT_STATE_DIR"
 
 cd "$REPO_ROOT"
-if [[ -n "$HEADLESS" ]]; then
-  exec cargo run ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} -p agent-core --example headless -- "$STATE_DIR" "$HEADLESS"
-fi
 exec cargo run ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} -p agent-app

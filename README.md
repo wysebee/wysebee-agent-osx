@@ -138,23 +138,20 @@ export PATH=/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH   # Homebrew's r
 cargo build --workspace
 cargo test --workspace            # agent-core against a fake cloud on 127.0.0.1; nothing real is touched
 ./scripts/check.sh                # before each commit: clippy, every test, 100% of agent-core's lines
-cargo run -p agent-core --example headless -- <state dir> "<agent name>"
-                                  # no window: <state dir>/allow stands in for the Allow
-                                  # clicks and the folder picker (folder:<path>, folder-write:<path>)
 cargo run -p agent-app            # the app: an icon in the menu bar and its window
 ```
 
 ### For development: `scripts/run_dev.sh`
 
 ```bash
-./scripts/run_dev.sh                 # from source, against Wysebee Cloud
-./scripts/run_dev.sh --url <address> # against another cloud
-./scripts/run_dev.sh --fresh         # forget this cloud's dev state first
-./scripts/run_dev.sh --headless "Dev agent"   # the headless example instead of the window
+./scripts/run_dev.sh                  # from source, against Wysebee Cloud
+./scripts/run_dev.sh --local-selfhost # against the self-hosted cloud on this Mac (port 8001)
+./scripts/run_dev.sh --local-dev      # against the cloud's development server (port 8000)
+./scripts/run_dev.sh --fresh          # forget this cloud's dev state first
 ```
 
 It sets `WYSEBEE_CLOUD_URL` and a state folder of its own per cloud
-(`~/Library/Application Support/Wysebee Agent Dev/<prod|custom>/`), so it runs beside an
+(`~/Library/Application Support/Wysebee Agent Dev/<prod|local-selfhost|local-dev>/`), so it runs beside an
 installed copy, paired as an agent of its own; the log goes to the terminal. The rest of
 this section is what the script does by hand.
 
