@@ -218,8 +218,6 @@ pub struct Status {
     pub any_program: bool,
     /// "Let Wysebee see and control this Mac's screen".
     pub screen_control: bool,
-    /// "Let Wysebee use this Mac as a developer".
-    pub dev_access: bool,
     /// "Let Wysebee use Android phones on this Mac".
     pub android_dev: bool,
     /// "Let Wysebee use iPhones and simulators on this Mac".
@@ -282,8 +280,6 @@ pub const PAUSED: &str = "Wysebee Agent is paused on that Mac. The person can tu
 pub const ANY_OFF: &str = "Running any program is off on that Mac. Only the programs the person allowed run there; they can turn on 'Let Wysebee run any program on this Mac' in Wysebee Agent.";
 /// A screen call while "Let Wysebee see and control this Mac's screen" is off.
 pub const SCREEN_OFF: &str = "Screen control is off on that Mac. The person can turn on 'Let Wysebee see and control this Mac's screen' in Wysebee Agent.";
-/// A developer call while "Let Wysebee use this Mac as a developer" is off.
-pub const DEV_OFF: &str = "Developer access is off on that Mac. The person can turn on 'Let Wysebee use this Mac as a developer' in Wysebee Agent.";
 /// An Android call while "Let Wysebee use Android phones on this Mac" is off.
 pub const ANDROID_OFF: &str = "The Android toolkit is off on that Mac. The person can turn on 'Let Wysebee use Android phones on this Mac' in Wysebee Agent.";
 /// An iPhone call while "Let Wysebee use iPhones on this Mac" is off.
@@ -324,8 +320,6 @@ struct Inner {
     /// One skill is allowed at a time.
     skilling: tokio::sync::Mutex<()>,
     attention: Mutex<Option<Hook>>,
-    /// Developer access's background jobs.
-    jobs: crate::dev::Jobs,
     /// Stops a sign-in waiting for the person's browser.
     stop_sign_in: Notify,
 }
@@ -386,7 +380,6 @@ impl Agent {
             pairing: tokio::sync::Mutex::new(()),
             skilling: tokio::sync::Mutex::new(()),
             attention: Mutex::new(None),
-            jobs: crate::dev::Jobs::default(),
             stop_sign_in: Notify::new(),
         }))
     }
@@ -448,7 +441,6 @@ impl Agent {
             paused: state.paused,
             any_program: state.any_program,
             screen_control: state.screen_control,
-            dev_access: state.dev_access,
             android_dev: state.android_dev,
             ios_dev: state.ios_dev,
             waiting: programs.iter().filter(|p| needs_allow(p.status)).count() + skills.iter().filter(|s| needs_allow(s.status)).count(),
@@ -524,7 +516,6 @@ impl Agent {
     /// go, and whatever runs is stopped.
     fn forget(&self, note: Option<&str>) {
         self.0.store.update(|s| s.forget_link());
-        self.0.jobs.stop_all();
         // The skills' copies go with the pairing, the person's own files in them too.
         for dir in [self.skills_dir(), self.cache_dir()] {
             if let Err(e) = std::fs::remove_dir_all(&dir) {
@@ -1018,7 +1009,6 @@ impl Agent {
     pub async fn set_paused(&self, paused: bool) {
         self.0.store.update(|s| s.paused = paused);
         if paused {
-            self.0.jobs.stop_all();
             let stopped: Vec<String> = {
                 let mut rt = self.0.rt.lock().unwrap();
                 rt.running.drain().map(|(id, running)| (id, running.abort()).0).collect()
@@ -1038,17 +1028,6 @@ impl Agent {
     pub fn set_any_program(&self, on: bool) {
         self.0.store.update(|s| s.any_program = on);
         tracing::info!(on, "any_program_set");
-        self.0.kick.notify_one();
-    }
-
-    /// "Let Wysebee use this Mac as a developer", on or off: the cloud learns at once. Turned
-    /// off, every background job is stopped.
-    pub fn set_dev_access(&self, on: bool) {
-        self.0.store.update(|s| s.dev_access = on);
-        if !on {
-            self.0.jobs.stop_all();
-        }
-        tracing::info!(on, "dev_access_set");
         self.0.kick.notify_one();
     }
 
@@ -1079,7 +1058,7 @@ impl Agent {
         let approved: Vec<String> = state.allowed_names().into_iter().take(link::MAX_APPROVED).collect();
         let approved_skills: Vec<String> = state.allowed_skill_names().into_iter().take(link::MAX_APPROVED_SKILLS).collect();
         let folders: Vec<Value> = state.folders.iter().take(folders::MAX_FOLDERS).map(Folder::reported).collect();
-        json!({"paused": state.paused, "extension_version": self.0.opts.version, "browser": link::mac_name(&self.0.opts.mac_name), "approved": approved, "approved_skills": approved_skills, "folders": folders, "any_program": state.any_program, "screen_control": state.screen_control, "dev_access": state.dev_access, "android_dev": state.android_dev, "ios_dev": state.ios_dev})
+        json!({"paused": state.paused, "extension_version": self.0.opts.version, "browser": link::mac_name(&self.0.opts.mac_name), "approved": approved, "approved_skills": approved_skills, "folders": folders, "any_program": state.any_program, "screen_control": state.screen_control, "android_dev": state.android_dev, "ios_dev": state.ios_dev})
     }
 
     /// One poll, and what it brought. Cut short and asked again when the status changes
@@ -1227,7 +1206,8 @@ impl Agent {
     }
 
     /// One call: `ping`, `local_run`, `skill_run`, `folder_call`, `program_run`, the screen's,
-    /// the developer's, `android_dev` or `ios_dev`. Anything else is refused.
+    /// `android_dev` or `ios_dev`. Anything else is refused (Developer access's `dev_shell`,
+    /// `dev_job` and `dev_file` too, since Wysebee Cloud took it away: CLOUD-80, DESKTOP-8).
     pub async fn perform(&self, op: &str, args: &Value) -> Result<Value, String> {
         match op {
             "ping" => Ok(json!({"pong": true})),
@@ -1235,9 +1215,6 @@ impl Agent {
             "program_run" => self.program_run(args).await,
             "screen_screenshot" => self.screen_call(None).await,
             "screen_action" => self.screen_call(Some(args.clone())).await,
-            "dev_shell" => self.dev_shell(args).await,
-            "dev_job" => self.dev_job(args),
-            "dev_file" => self.dev_file(args).await,
             "android_dev" => self.android_dev(args).await,
             "ios_dev" => self.ios_dev(args).await,
             "skill_run" => self.skill_run(args).await,
@@ -1319,60 +1296,6 @@ impl Agent {
             return Err(off.into());
         }
         Ok(())
-    }
-
-    /// `dev_shell`: a command through zsh (or bash, or sh), in the folder it names —
-    /// waited for (at most 220 s), or started as a background job. The command itself is never
-    /// logged.
-    async fn dev_shell(&self, args: &Value) -> Result<Value, String> {
-        self.may(|s| s.dev_access, DEV_OFF)?;
-        let ask = crate::dev::ask(args, &self.0.opts.home)?;
-        let (name, _) = crate::dev::shell_of(&ask.shell)?;
-        let path = self.0.opts.path.as_deref();
-        let exe = programs::resolve(name, path).ok_or_else(|| format!("There is no program '{name}' on this Mac."))?;
-        tracing::info!(shell = name, background = ask.background, "dev_shell");
-        let child = crate::dev::command(&exe, &ask).spawn().map_err(|e| format!("{name} could not be started: {e}"))?;
-        if ask.background {
-            let job = self.0.jobs.start(&ask.command, child)?;
-            return Ok(json!({"job": job, "status": "running", "note": "Started in the background: read its output with dev_job."}));
-        }
-        // Waited for; past the limit the wait is dropped, and the shell killed with it.
-        match tokio::time::timeout(ask.limit, child.wait_with_output()).await {
-            Err(_) => Err(format!("The command did not finish within {} seconds and was stopped. Run a longer one in the background (\"background\": true).", ask.limit.as_secs())),
-            Ok(out) => out.map(|o| crate::dev::answer(&o)).map_err(|e| format!("The command could not be waited for: {e}")),
-        }
-    }
-
-    /// `dev_job`: a background job's output and state (`output`, its newest characters), stop
-    /// it (`stop`), or every job (`list`).
-    fn dev_job(&self, args: &Value) -> Result<Value, String> {
-        self.may(|s| s.dev_access, DEV_OFF)?;
-        let action = args.get("action").and_then(Value::as_str).unwrap_or("output");
-        if action == "list" {
-            return Ok(json!({"jobs": self.0.jobs.list()}));
-        }
-        let id = args.get("job").and_then(Value::as_str).unwrap_or("");
-        let job = self.0.jobs.get(id).ok_or(format!("There is no job '{id}': list them with action list."))?;
-        match action {
-            "output" => {
-                let tail = args.get("tail").and_then(Value::as_u64).map_or(crate::dev::MAX_OUT, |t| (t as usize).clamp(1, crate::dev::MAX_OUT));
-                Ok(job.report(id, tail))
-            }
-            "stop" => {
-                let stopped = self.0.jobs.stop(id);
-                Ok(json!({"job": id, "stopped": stopped}))
-            }
-            other => Err(format!("'{other}' is not an action: output, stop or list.")),
-        }
-    }
-
-    /// `dev_file`: read, write, edit, glob, grep or list, anywhere (on a blocking thread).
-    async fn dev_file(&self, args: &Value) -> Result<Value, String> {
-        self.may(|s| s.dev_access, DEV_OFF)?;
-        let (home, args) = (self.0.opts.home.clone(), args.clone());
-        let tool = args.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
-        tracing::info!(tool = %tool, "dev_file");
-        tokio::task::spawn_blocking(move || crate::dev::file(&home, &args)).await.map_err(|e| format!("The file tool stopped: {e}"))?
     }
 
     /// `android_dev`: one of the Android toolkit's tools `{tool, args}`, through adb.

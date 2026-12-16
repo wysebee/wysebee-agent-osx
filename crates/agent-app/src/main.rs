@@ -207,13 +207,6 @@ async fn set_screen_control(agent: State<'_, Agent>, on: bool) -> Result<(), Str
     Ok(())
 }
 
-/// "Let Wysebee use this Mac as a developer", on or off (the window asks first before on).
-#[tauri::command]
-async fn set_dev_access(agent: State<'_, Agent>, on: bool) -> Result<(), String> {
-    agent.set_dev_access(on);
-    Ok(())
-}
-
 /// "Let Wysebee use Android phones on this Mac", on or off (the window asks first before on).
 #[tauri::command]
 async fn set_android_dev(agent: State<'_, Agent>, on: bool) -> Result<(), String> {
@@ -309,7 +302,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_dialog::init())
         .manage(agent)
-        .invoke_handler(tauri::generate_handler![status, start_pairing, sign_in, reconnect, cancel_sign_in, cancel_pairing, allow, revoke, allow_skill, revoke_skill, show_skill_folder, choose_folder, add_folder, update_folder, remove_folder, set_paused, set_any_program, set_screen_control, set_dev_access, set_android_dev, set_ios_dev, unpair, set_autostart, set_theme])
+        .invoke_handler(tauri::generate_handler![status, start_pairing, sign_in, reconnect, cancel_sign_in, cancel_pairing, allow, revoke, allow_skill, revoke_skill, show_skill_folder, choose_folder, add_folder, update_folder, remove_folder, set_paused, set_any_program, set_screen_control, set_android_dev, set_ios_dev, unpair, set_autostart, set_theme])
         .setup(move |app| {
             // A menu bar app: no Dock icon, no app menu.
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
