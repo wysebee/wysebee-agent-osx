@@ -114,7 +114,7 @@ fn text_of(o: &Out) -> String {
 }
 
 fn said(text: String) -> Value {
-    json!({"text": crate::dev::cut(&text, MAX_OUT, false)})
+    json!({"text": crate::toolkit::cut(&text, MAX_OUT, false)})
 }
 
 /// Xcode's answer: what it printed, or why it failed.
@@ -234,7 +234,7 @@ pub async fn call(tool: &str, args: &Value, home: &Path, tmp: &Path, run: Run<'_
             let all = text_of(&o);
             let kept: Vec<&str> = all.lines().filter(|l| contains.is_empty() || l.to_lowercase().contains(&contains)).collect();
             let tail = kept[kept.len().saturating_sub(2_000)..].join("\n");
-            Ok(json!({"text": crate::dev::cut(if kept.is_empty() { "No log lines match." } else { &tail }, MAX_OUT, true)}))
+            Ok(json!({"text": crate::toolkit::cut(if kept.is_empty() { "No log lines match." } else { &tail }, MAX_OUT, true)}))
         }
         "ios_apps" => {
             let d = target(run, tmp, args, false, true).await?;
@@ -300,7 +300,7 @@ pub async fn call(tool: &str, args: &Value, home: &Path, tmp: &Path, run: Run<'_
             answer(run(words(&["simctl", "ui", &d.udid, "appearance", &mode]), TIMEOUT).await?, &format!("{} is {mode} now.", d.name))
         }
         "ios_install" => {
-            let app = crate::dev::path_of(home, &text("app"))?;
+            let app = crate::toolkit::path_of(home, &text("app"))?;
             let ext = app.extension().and_then(|e| e.to_str()).map(str::to_lowercase).unwrap_or_default();
             let d = target(run, tmp, args, false, true).await?;
             let path = app.to_string_lossy().to_string();

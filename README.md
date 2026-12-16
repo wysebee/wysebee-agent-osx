@@ -71,8 +71,6 @@ Under Settings, "What Wysebee may do on this Mac", besides running the programs 
   `sudo` or `env`) and `rm` are refused.
 - **See and control the screen**: screenshots, the mouse and the keyboard, with a red ring
   where it clicks. macOS asks you to allow Screen Recording and Accessibility.
-- **Work as a developer**: zsh and bash commands, and files anywhere on this Mac, as you —
-  builds can run in the background.
 - **Use Android phones**: the phones and emulators adb sees (Android Studio's SDK, or
   `brew install android-platform-tools`).
 - **Use iPhones and simulators**: through Xcode — boot simulators, take their screenshots,
