@@ -534,6 +534,7 @@ impl Bench {
             home: self.home(),
             path: Some(self.bin().into_os_string()),
             cloud_url: cloud_url.map(str::to_string),
+            one_cloud: false,
             secrets: self.secrets.clone(),
             mac_name: "Test MacBook Pro with a very long name indeed.local".into(),
             version: "0.1.0".into(),

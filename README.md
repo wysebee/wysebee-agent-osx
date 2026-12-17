@@ -158,11 +158,14 @@ this section is what the script does by hand.
 ### Against another cloud
 
 ```bash
-WYSEBEE_CLOUD_URL=https://cloud.example.com cargo run -p agent-app
+WYSEBEE_CLOUD_URL=https://cloud.example.com cargo run -p agent-app --features dev-cloud
 ```
 
-The variable is the only way to pick another cloud (https, or http to this computer); without
-it the app uses `https://app.wysebee.com`, and the window has no setting for it. Then sign
+The variable is the only way to pick another cloud (https, or http to this computer), and
+**only a build with the `dev-cloud` feature reads it** (`scripts/run_dev.sh` builds that way).
+A release build is made without it: it always uses `https://app.wysebee.com`, whatever the
+environment says, and a pairing it finds made with another cloud is forgotten at launch, so
+it asks you to sign in again. The window has no setting for it either. Then sign
 in as above. A cloud whose
 sign-in the app cannot do (a self-hosted one with an access token) pairs with a code instead:
 the window shows a name field and **Pair**, and you type the code in that Wysebee under
@@ -179,8 +182,10 @@ Callback URLs. No client id, secret or token is in this repository.
 To keep a development copy apart from an installed one, move its state folder:
 
 ```bash
-WYSEBEE_AGENT_STATE_DIR=/tmp/wysebee-agent-dev cargo run -p agent-app
+WYSEBEE_AGENT_STATE_DIR=/tmp/wysebee-agent-dev cargo run -p agent-app --features dev-cloud
 ```
+
+(Like the cloud, only a `dev-cloud` build reads it: a release build always uses its own folder.)
 
 (A state folder other than the default has a Keychain item of its own, so the two copies'
 pairings never replace each other. A development build is signed differently from an

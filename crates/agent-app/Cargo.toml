@@ -30,6 +30,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # `cargo run` works without it.
 custom-protocol = ["tauri/custom-protocol"]
 
+# Development only (scripts/run_dev.sh): read WYSEBEE_CLOUD_URL and WYSEBEE_AGENT_STATE_DIR.
+# A release build never has it, so it uses Wysebee Cloud and its own state folder (DESKTOP-12).
+dev-cloud = []
+
 # Screen control (src/screen.rs): the display captured, the mouse and keyboard worked.
 [target."cfg(target_os = \"macos\")".dependencies]
 enigo = "0.6.1"

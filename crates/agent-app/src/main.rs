@@ -38,6 +38,18 @@ use tauri_plugin_dialog::DialogExt;
 
 /// Moves the state folder (a second copy beside the installed one, for development).
 const STATE_DIR_ENV: &str = "WYSEBEE_AGENT_STATE_DIR";
+/// Built with the `dev-cloud` feature (`scripts/run_dev.sh`): `WYSEBEE_CLOUD_URL` and
+/// `WYSEBEE_AGENT_STATE_DIR` are read. A release build is built without it (DESKTOP-12).
+const DEV_CLOUD: bool = cfg!(feature = "dev-cloud");
+
+/// A development variable: its value in a `dev-cloud` build, never in a release one.
+fn dev_env(name: &str) -> Option<String> {
+    if DEV_CLOUD {
+        std::env::var(name).ok()
+    } else {
+        None
+    }
+}
 
 /// This Mac's name as System Settings shows it; "Mac" when it cannot be asked.
 fn mac_name() -> String {
@@ -258,7 +270,9 @@ async fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
 fn main() {
     let home = dirs::home_dir().expect("this account has no home folder");
     let default_dir = approvals::default_dir(&home);
-    let state_dir = std::env::var_os(STATE_DIR_ENV).map(PathBuf::from).unwrap_or_else(|| default_dir.clone());
+    // Another state folder, and another cloud below, are for a development build only
+    // (DESKTOP-12): a release build ignores both variables, whoever sets them.
+    let state_dir = dev_env(STATE_DIR_ENV).map(PathBuf::from).unwrap_or_else(|| default_dir.clone());
     // Two instances would take each other's calls: the second one ends at once — before
     // the log is opened, which would empty the first one's — and brings the first one's
     // window forward, so opening the app again is never met with nothing.
@@ -276,7 +290,8 @@ fn main() {
         state_dir: state_dir.clone(),
         path: Some(program_path(&home)),
         home,
-        cloud_url: std::env::var(cloud::ENV).ok(),
+        cloud_url: dev_env(cloud::ENV),
+        one_cloud: !DEV_CLOUD,
         // The installed app's folder keeps `link-secret`; another folder has its own item.
         secrets: Arc::new(Keychain { account: secrets::keychain_account(&state_dir, &default_dir) }),
         mac_name: mac_name(),
@@ -295,7 +310,7 @@ fn main() {
         }),
         callback_ports: agent_core::signin::CALLBACK_PORTS.to_vec(),
     });
-    tracing::info!(version = agent_core::VERSION, state_dir = %state_dir.display(), cloud = %agent.cloud().0, "agent_starting");
+    tracing::info!(version = agent_core::VERSION, state_dir = %state_dir.display(), cloud = %agent.cloud().0, dev_cloud = DEV_CLOUD, "agent_starting");
 
     let core = agent.clone();
     let app = tauri::Builder::default()

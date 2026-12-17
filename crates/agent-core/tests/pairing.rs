@@ -6,6 +6,7 @@ mod common;
 use agent_core::cloud::Source;
 use agent_core::link::secret_hash;
 use agent_core::secrets::SecretStore;
+use agent_core::agent::Options;
 use agent_core::{Agent, Step};
 use common::{fake, pair, program, Bench, Mode, LINK_ID};
 use serde_json::json;
@@ -328,4 +329,35 @@ async fn the_link_follows_no_redirect() {
     let answer = client.start(&base, "Mac helper", "a-secret", "Test Mac", "0.1.0", None, std::time::Duration::from_secs(5)).await;
     assert_eq!(answer.unwrap_err().message(), "Wysebee Cloud answered 307.");
     assert_eq!(followed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_release_build_forgets_a_link_made_with_another_cloud() {
+    let (fake, bench) = (fake().await, Bench::new());
+    let agent = bench.agent(&fake);
+    pair(&agent, &fake).await;
+    drop(agent);
+
+    // A development build (as the tests are) keeps it, whatever the environment says.
+    let dev = Agent::open(bench.options(None, Bench::timing()));
+    assert_eq!(dev.state().link.map(|l| l.cloud_url), Some(fake.url.clone()));
+    drop(dev);
+
+    // A release build whose one cloud is the same keeps it too.
+    let same = Agent::open(Options { one_cloud: true, ..bench.options(Some(&fake.url), Bench::timing()) });
+    assert_eq!(same.status().state, "paired");
+    drop(same);
+
+    // A release build, whose one cloud is Wysebee Cloud: the link to the fake one is
+    // forgotten at open, with its secret, and the Mac is signed out (DESKTOP-12).
+    let release = Agent::open(Options { one_cloud: true, ..bench.options(None, Bench::timing()) });
+    assert!(release.state().link.is_none());
+    assert_eq!(release.status().state, "unpaired");
+    assert!(release.status().note.unwrap().contains("another Wysebee Cloud"));
+    assert!(release.state().signed_out);
+    assert_eq!(bench.secrets.get().unwrap(), None);
+    // Nothing to forget the next time.
+    drop(release);
+    let again = Agent::open(Options { one_cloud: true, ..bench.options(None, Bench::timing()) });
+    assert_eq!(again.status().note, None);
 }

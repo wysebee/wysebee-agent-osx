@@ -56,4 +56,5 @@ echo "Cloud:  $WYSEBEE_CLOUD_URL"
 echo "State:  $WYSEBEE_AGENT_STATE_DIR"
 
 cd "$REPO_ROOT"
-exec cargo run ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} -p agent-app
+# dev-cloud: only such a build reads WYSEBEE_CLOUD_URL and WYSEBEE_AGENT_STATE_DIR (DESKTOP-12).
+exec cargo run ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} -p agent-app --features dev-cloud
