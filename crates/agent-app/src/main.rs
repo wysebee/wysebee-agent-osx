@@ -13,9 +13,11 @@
 //! - **Show in Finder** opens a skill's own folder with `/usr/bin/open`, the path as its one
 //!   argument (never a shell).
 //! - What is real here and handed to the core: the state folder
-//!   (`~/Library/Application Support/Wysebee Agent`; `WYSEBEE_AGENT_STATE_DIR` moves it),
-//!   the person's home, the `PATH` plus Homebrew's folders and the Android SDK's
-//!   `platform-tools`, the Keychain, the screen (`screen.rs`) and `WYSEBEE_CLOUD_URL`.
+//!   (`~/Library/Application Support/Wysebee Agent`, or a development build's own), the
+//!   person's home, the `PATH` plus Homebrew's folders and the Android SDK's
+//!   `platform-tools`, the Keychain, the screen (`screen.rs`) and the build's cloud. The
+//!   cloud and the folder are compiled in (features `dev`, `local-dev`, `local-selfhost`):
+//!   nothing in the environment changes them.
 //!
 //! Not sandboxed (it starts programs), and distributed outside the Mac App Store.
 
@@ -30,24 +32,35 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agent_core::secrets::{self, Keychain};
-use agent_core::{agent, approvals, cloud, programs, Agent, Options, Timing};
+use agent_core::{agent, approvals, programs, Agent, Options, Timing};
 use serde_json::Value;
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::DialogExt;
 
-/// Moves the state folder (a second copy beside the installed one, for development).
-const STATE_DIR_ENV: &str = "WYSEBEE_AGENT_STATE_DIR";
-/// Built with the `dev-cloud` feature (`scripts/run_dev.sh`): `WYSEBEE_CLOUD_URL` and
-/// `WYSEBEE_AGENT_STATE_DIR` are read. A release build is built without it (DESKTOP-12).
-const DEV_CLOUD: bool = cfg!(feature = "dev-cloud");
+// The cloud and the state folder are the build's (DESKTOP-12): chosen by agent-app's features
+// when it is compiled, never read from the environment. A release build has none of them.
+#[cfg(all(feature = "local-dev", feature = "local-selfhost"))]
+compile_error!("local-dev and local-selfhost are two clouds: build with one of them");
 
-/// A development variable: its value in a `dev-cloud` build, never in a release one.
-fn dev_env(name: &str) -> Option<String> {
-    if DEV_CLOUD {
-        std::env::var(name).ok()
+/// A development build (`scripts/run_dev.sh`): a state folder of its own, beside an
+/// installed copy's, so its pairing and Keychain item are never the installed app's.
+const DEV: bool = cfg!(feature = "dev");
+
+/// The build's cloud (none: Wysebee Cloud) and its development state folder's name.
+#[cfg(feature = "local-dev")]
+const BUILD: (Option<&str>, &str) = (Some("http://localhost:8000"), "local-dev");
+#[cfg(feature = "local-selfhost")]
+const BUILD: (Option<&str>, &str) = (Some("http://localhost:8001"), "local-selfhost");
+#[cfg(not(any(feature = "local-dev", feature = "local-selfhost")))]
+const BUILD: (Option<&str>, &str) = (None, "prod");
+
+/// The state folder: the installed app's, or a development build's own.
+fn state_dir(home: &Path, default_dir: &Path) -> PathBuf {
+    if DEV {
+        home.join("Library").join("Application Support").join("Wysebee Agent Dev").join(BUILD.1)
     } else {
-        None
+        default_dir.to_path_buf()
     }
 }
 
@@ -270,9 +283,7 @@ async fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
 fn main() {
     let home = dirs::home_dir().expect("this account has no home folder");
     let default_dir = approvals::default_dir(&home);
-    // Another state folder, and another cloud below, are for a development build only
-    // (DESKTOP-12): a release build ignores both variables, whoever sets them.
-    let state_dir = dev_env(STATE_DIR_ENV).map(PathBuf::from).unwrap_or_else(|| default_dir.clone());
+    let state_dir = state_dir(&home, &default_dir);
     // Two instances would take each other's calls: the second one ends at once — before
     // the log is opened, which would empty the first one's — and brings the first one's
     // window forward, so opening the app again is never met with nothing.
@@ -290,8 +301,7 @@ fn main() {
         state_dir: state_dir.clone(),
         path: Some(program_path(&home)),
         home,
-        cloud_url: dev_env(cloud::ENV),
-        one_cloud: !DEV_CLOUD,
+        cloud_url: BUILD.0.map(str::to_string),
         // The installed app's folder keeps `link-secret`; another folder has its own item.
         secrets: Arc::new(Keychain { account: secrets::keychain_account(&state_dir, &default_dir) }),
         mac_name: mac_name(),
@@ -310,7 +320,7 @@ fn main() {
         }),
         callback_ports: agent_core::signin::CALLBACK_PORTS.to_vec(),
     });
-    tracing::info!(version = agent_core::VERSION, state_dir = %state_dir.display(), cloud = %agent.cloud().0, dev_cloud = DEV_CLOUD, "agent_starting");
+    tracing::info!(version = agent_core::VERSION, state_dir = %state_dir.display(), cloud = %agent.cloud().0, dev = DEV, "agent_starting");
 
     let core = agent.clone();
     let app = tauri::Builder::default()

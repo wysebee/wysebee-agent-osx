@@ -77,7 +77,7 @@ pub const KEYCHAIN_ACCOUNT: &str = "link-secret";
 /// The Keychain item's account for a state folder: [`KEYCHAIN_ACCOUNT`] for the default
 /// one, else `link-secret <the first 16 hex digits of the folder path's SHA-256>`. The
 /// secret belongs with the state file that holds its link, so a copy run with another
-/// state folder (`WYSEBEE_AGENT_STATE_DIR`, `scripts/run_dev.sh`) pairs without replacing
+/// state folder (a development build, `scripts/run_dev.sh`) pairs without replacing
 /// the installed copy's secret.
 pub fn keychain_account(state_dir: &std::path::Path, default_dir: &std::path::Path) -> String {
     if state_dir == default_dir {

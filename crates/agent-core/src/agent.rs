@@ -103,12 +103,9 @@ pub struct Options {
     /// The `PATH` programs are looked for on when one is allowed
     /// ([`programs::search_path`] of the app's own).
     pub path: Option<OsString>,
-    /// `WYSEBEE_CLOUD_URL`, when set: the cloud a new pairing is made with. A release build
-    /// never reads it (none: Wysebee Cloud); only a build with agent-app's `dev-cloud` does.
+    /// The cloud this build talks to (agent-app's features); none: Wysebee Cloud. It is the
+    /// app's one cloud: a link made with any other is forgotten when the agent opens.
     pub cloud_url: Option<String>,
-    /// A release build (DESKTOP-12): its one cloud is [`Agent::cloud`]'s, so a link made with
-    /// any other is forgotten when the agent opens, as a Sign out forgets it.
-    pub one_cloud: bool,
     /// Where the link's secret is kept.
     pub secrets: Arc<dyn SecretStore>,
     /// This Mac's name.
@@ -390,11 +387,12 @@ impl Agent {
         agent
     }
 
-    /// In a release build, a link made with another cloud than the one it may use is no
-    /// pairing of this Mac's: forgotten (its secret, approvals, folders and switches with it)
-    /// and signed out, so the window asks the person to sign in again.
+    /// A link made with another cloud than this build's is no pairing of this Mac's
+    /// (DESKTOP-12): forgotten (its secret, approvals, folders, switches and skill copies with
+    /// it, as a Sign out forgets them) and signed out, so the window asks to sign in again.
+    /// Two spellings of one cloud are one cloud ([`cloud::same`]).
     fn forget_other_cloud(&self) {
-        let Some(link) = self.0.store.get().link.filter(|l| self.0.opts.one_cloud && l.cloud_url != self.cloud().0) else { return };
+        let Some(link) = self.0.store.get().link.filter(|l| !cloud::same(&l.cloud_url, &self.cloud().0)) else { return };
         tracing::warn!(link_cloud = %link.cloud_url, "link_to_other_cloud_forgotten");
         self.forget(Some("This Mac was paired with another Wysebee Cloud. Sign in again."));
         self.0.store.update(|s| s.signed_out = true);
