@@ -419,3 +419,38 @@ async fn a_poll_slower_than_the_gap_is_followed_at_once() {
     assert!(gap >= Duration::from_millis(600) && gap < Duration::from_millis(1000), "{gap:?}");
     assert_eq!(agent.status().state, "waiting");
 }
+
+/// What the agent logs, for the length of a test on this thread.
+#[derive(Clone, Default)]
+struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_failed_poll_names_the_cloud_it_tried() {
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (fake, bench) = (fake().await, Bench::new());
+    let agent = bench.agent(&fake);
+    pair(&agent, &fake).await;
+    fake.set(|c| c.mode = Mode::Down);
+    let looping = agent.clone();
+    let task = tokio::spawn(async move { looping.run().await });
+    let text = || String::from_utf8_lossy(&logged.0.lock().unwrap()).into_owned();
+    until("a poll fails", || text().contains("poll_failed")).await;
+    task.abort();
+    // The cloud's address, so the log says where the app was trying to go (DESKTOP-10).
+    let line = text().lines().find(|l| l.contains("poll_failed")).unwrap().to_string();
+    assert!(line.contains(&format!("cloud={}", fake.url)), "{line}");
+}

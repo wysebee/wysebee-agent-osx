@@ -1444,7 +1444,9 @@ impl Agent {
                 Step::Failed(error) => {
                     let wait = t.backoff_after(failures);
                     failures += 1;
-                    tracing::warn!(%error, failures, "poll_failed");
+                    // Where it tried (an address, nothing secret): the build's one cloud, which
+                    // a link always has (DESKTOP-10, DESKTOP-12).
+                    tracing::warn!(%error, failures, cloud = %self.cloud().0, "poll_failed");
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
                         _ = self.0.kick.notified() => {}
