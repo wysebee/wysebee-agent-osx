@@ -103,7 +103,8 @@ pub struct Options {
     /// The `PATH` programs are looked for on when one is allowed
     /// ([`programs::search_path`] of the app's own).
     pub path: Option<OsString>,
-    /// `WYSEBEE_CLOUD_URL`, when set: the cloud a new pairing is made with.
+    /// The cloud this build talks to (agent-app's features); none: Wysebee Cloud. It is the
+    /// app's one cloud: a link made with any other is forgotten when the agent opens.
     pub cloud_url: Option<String>,
     /// Where the link's secret is kept.
     pub secrets: Arc<dyn SecretStore>,
@@ -371,7 +372,7 @@ impl Agent {
     pub fn open(opts: Options) -> Agent {
         let store = Store::open(&opts.state_dir);
         let seen_waiting = waiting_keys(&store.get());
-        Agent(Arc::new(Inner {
+        let agent = Agent(Arc::new(Inner {
             opts,
             store,
             client: Client::new(),
@@ -381,7 +382,20 @@ impl Agent {
             skilling: tokio::sync::Mutex::new(()),
             attention: Mutex::new(None),
             stop_sign_in: Notify::new(),
-        }))
+        }));
+        agent.forget_other_cloud();
+        agent
+    }
+
+    /// A link made with another cloud than this build's is no pairing of this Mac's
+    /// (DESKTOP-12): forgotten (its secret, approvals, folders, switches and skill copies with
+    /// it, as a Sign out forgets them) and signed out, so the window asks to sign in again.
+    /// Two spellings of one cloud are one cloud ([`cloud::same`]).
+    fn forget_other_cloud(&self) {
+        let Some(link) = self.0.store.get().link.filter(|l| !cloud::same(&l.cloud_url, &self.cloud().0)) else { return };
+        tracing::warn!(link_cloud = %link.cloud_url, "link_to_other_cloud_forgotten");
+        self.forget(Some("This Mac was paired with another Wysebee Cloud. Sign in again."));
+        self.0.store.update(|s| s.signed_out = true);
     }
 
     /// Called when a program starts waiting for the person's Allow (the shell shows the

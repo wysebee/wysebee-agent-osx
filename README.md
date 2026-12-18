@@ -147,23 +147,26 @@ cargo run -p agent-app            # the app: an icon in the menu bar and its win
 ./scripts/run_dev.sh                  # from source, against Wysebee Cloud
 ./scripts/run_dev.sh --local-selfhost # against the self-hosted cloud on this Mac (port 8001)
 ./scripts/run_dev.sh --local-dev      # against the cloud's development server (port 8000)
-./scripts/run_dev.sh --fresh          # forget this cloud's dev state first
 ```
 
-It sets `WYSEBEE_CLOUD_URL` and a state folder of its own per cloud
-(`~/Library/Application Support/Wysebee Agent Dev/<prod|local-selfhost|local-dev>/`), so it runs beside an
-installed copy, paired as an agent of its own; the log goes to the terminal. The rest of
-this section is what the script does by hand.
+Each builds the app for that cloud, with a state folder of its own
+(`~/Library/Application Support/Wysebee Agent Dev/<prod|local-selfhost|local-dev>/`), so it
+runs beside an installed copy, paired as an agent of its own. To start over, sign out in the
+window. The rest of this section is what the script does by hand.
 
-### Against another cloud
+### The cloud is chosen when the app is built
 
 ```bash
-WYSEBEE_CLOUD_URL=https://cloud.example.com cargo run -p agent-app
+cargo run -p agent-app --features dev              # Wysebee Cloud, a development state folder
+cargo run -p agent-app --features local-dev        # http://localhost:8000
+cargo run -p agent-app --features local-selfhost   # http://localhost:8001
 ```
 
-The variable is the only way to pick another cloud (https, or http to this computer); without
-it the app uses `https://app.wysebee.com`, and the window has no setting for it. Then sign
-in as above. A cloud whose
+A build with none of these features is the release build: it always uses
+`https://app.wysebee.com` and the installed app's state folder. **The app reads no
+environment variable for its cloud or its folder**, and the window has no setting for them.
+Every build has one cloud: a pairing it finds made with another is forgotten at launch, and
+it asks you to sign in again. Then sign in as above. A cloud whose
 sign-in the app cannot do (a self-hosted one with an access token) pairs with a code instead:
 the window shows a name field and **Pair**, and you type the code in that Wysebee under
 **Devices**.
@@ -176,11 +179,8 @@ secret** — none is in this app, and none is needed — and comes back to
 listens only while you sign in. Those three addresses are the application's Allowed
 Callback URLs. No client id, secret or token is in this repository.
 
-To keep a development copy apart from an installed one, move its state folder:
-
-```bash
-WYSEBEE_AGENT_STATE_DIR=/tmp/wysebee-agent-dev cargo run -p agent-app
-```
+A development build (any of the features above) keeps its state apart from an installed
+copy's, in `~/Library/Application Support/Wysebee Agent Dev/<prod|local-dev|local-selfhost>/`.
 
 (A state folder other than the default has a Keychain item of its own, so the two copies'
 pairings never replace each other. A development build is signed differently from an

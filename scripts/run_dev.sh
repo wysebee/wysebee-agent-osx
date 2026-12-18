@@ -4,15 +4,15 @@
 #   ./scripts/run_dev.sh                    # Wysebee Cloud (https://app.wysebee.com)
 #   ./scripts/run_dev.sh --local-selfhost   # the self-hosted cloud on this Mac (http://localhost:8001)
 #   ./scripts/run_dev.sh --local-dev        # the cloud's development server (http://localhost:8000)
-#   ./scripts/run_dev.sh --fresh            # forget this cloud's dev state first (unpaired, no folders)
-#   ./scripts/run_dev.sh --release          # a release build
+#   ./scripts/run_dev.sh --release          # an optimized build
 #
-# Pair with a Wysebee that talks to the same cloud.
+# Pair with a Wysebee that talks to the same cloud. To start over, sign out in the window
+# (Account > Sign out): it forgets the pairing, its secret, approvals, folders and switches.
 #
-# Each cloud keeps its own state folder, apart from an installed copy:
-#   ~/Library/Application Support/Wysebee Agent Dev/<prod|local-selfhost|local-dev>/
-# (WYSEBEE_AGENT_STATE_DIR overrides it). One instance runs per state folder, so this can
-# run beside the installed app. The log goes to this terminal.
+# The cloud is compiled in (agent-app's features dev, local-selfhost, local-dev): the app
+# reads no environment for it. Each cloud keeps its own state folder, apart from an
+# installed copy: ~/Library/Application Support/Wysebee Agent Dev/<prod|local-selfhost|local-dev>/
+# One instance runs per state folder, so this can run beside the installed app.
 #
 # The Keychain item follows the state folder: the installed app's is account link-secret,
 # each folder here has its own (link-secret <hash of the folder>), so pairing here leaves
@@ -23,37 +23,26 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"   # Homebrew's rustup is keg-only
 
-ENV_NAME="prod"
+FEATURE="dev"
 URL="https://app.wysebee.com"
-FRESH=0
+STATE_NAME="prod"
 PROFILE_ARGS=()
 
-usage() { sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --local-selfhost) URL="http://localhost:8001"; ENV_NAME="local-selfhost"; shift ;;
-    --local-dev) URL="http://localhost:8000"; ENV_NAME="local-dev"; shift ;;
-    --fresh) FRESH=1; shift ;;
+    --local-selfhost) FEATURE="local-selfhost"; URL="http://localhost:8001"; STATE_NAME="local-selfhost"; shift ;;
+    --local-dev) FEATURE="local-dev"; URL="http://localhost:8000"; STATE_NAME="local-dev"; shift ;;
     --release) PROFILE_ARGS=(--release); shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-STATE_DIR="${WYSEBEE_AGENT_STATE_DIR:-$HOME/Library/Application Support/Wysebee Agent Dev/$ENV_NAME}"
-
-if [[ "$FRESH" == 1 && -d "$STATE_DIR" ]]; then
-  echo "Removing dev state: $STATE_DIR"
-  rm -rf -- "$STATE_DIR"
-fi
-mkdir -p "$STATE_DIR"
-
-export WYSEBEE_CLOUD_URL="$URL"
-export WYSEBEE_AGENT_STATE_DIR="$STATE_DIR"
-
-echo "Cloud:  $WYSEBEE_CLOUD_URL"
-echo "State:  $WYSEBEE_AGENT_STATE_DIR"
+# Printed only: the build names the same ones (crates/agent-app/src/main.rs, BUILD).
+echo "Cloud:  $URL"
+echo "State:  $HOME/Library/Application Support/Wysebee Agent Dev/$STATE_NAME"
 
 cd "$REPO_ROOT"
-exec cargo run ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} -p agent-app
+exec cargo run ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} -p agent-app --features "$FEATURE"

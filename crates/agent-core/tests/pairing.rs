@@ -16,7 +16,7 @@ async fn pairing_shows_a_code_and_ends_paired_as_a_new_agent() {
     let agent = bench.agent(&fake);
     let before = agent.status();
     assert_eq!((before.state, before.connected, before.code.clone()), ("unpaired", false, None));
-    assert_eq!((before.cloud_url.as_str(), before.cloud_url_source), (fake.url.as_str(), Source::Env));
+    assert_eq!((before.cloud_url.as_str(), before.cloud_url_source), (fake.url.as_str(), Source::Build));
     assert_eq!(agent.step().await, Step::Idle, "nothing to ask while unpaired");
 
     agent.start_pairing("  Mac helper ").await.unwrap();
@@ -241,9 +241,9 @@ async fn unpairing_and_cancelling_tell_the_cloud() {
 }
 
 #[tokio::test]
-async fn the_cloud_address_is_the_environments_or_the_default_and_a_link_keeps_its_own() {
+async fn the_cloud_is_the_builds_or_the_default() {
     let (fake, bench) = (fake().await, Bench::new());
-    // No environment: the default.
+    // None handed in (a release build): the default.
     let agent = Agent::open(bench.options(None, Bench::timing()));
     assert_eq!(agent.cloud(), ("https://app.wysebee.com".to_string(), Source::Default));
     // One that does not pass the rule is not used.
@@ -251,18 +251,12 @@ async fn the_cloud_address_is_the_environments_or_the_default_and_a_link_keeps_i
     assert_eq!(insecure.cloud(), ("https://app.wysebee.com".to_string(), Source::Default));
     drop((agent, insecure));
 
-    // The environment's: this computer's fake cloud, which the pairing is made with.
+    // The build's: this computer's fake cloud, which the pairing is made with.
     let agent = Agent::open(bench.options(Some(&format!("{}/", fake.url)), Bench::timing()));
-    assert_eq!((agent.status().cloud_url, agent.status().cloud_url_source), (fake.url.clone(), Source::Env));
+    assert_eq!((agent.status().cloud_url, agent.status().cloud_url_source), (fake.url.clone(), Source::Build));
     pair(&agent, &fake).await;
     assert_eq!(agent.state().link.unwrap().cloud_url, fake.url);
-
-    // The link keeps the cloud it was made with, whatever the environment says now: its
-    // secret goes nowhere else.
-    let moved = Agent::open(bench.options(Some("https://elsewhere.example"), Bench::timing()));
-    assert_eq!(moved.cloud(), ("https://elsewhere.example".to_string(), Source::Env));
-    assert_eq!((moved.status().cloud_url, moved.status().cloud_url_source), (fake.url.clone(), Source::Env));
-    assert_eq!(moved.step().await, Step::Paired { calls: 0 });
+    // Its secret goes nowhere else: a build for another cloud forgets the link (below).
 }
 
 #[tokio::test]
@@ -328,4 +322,33 @@ async fn the_link_follows_no_redirect() {
     let answer = client.start(&base, "Mac helper", "a-secret", "Test Mac", "0.1.0", None, std::time::Duration::from_secs(5)).await;
     assert_eq!(answer.unwrap_err().message(), "Wysebee Cloud answered 307.");
     assert_eq!(followed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_link_made_with_another_cloud_than_the_builds_is_forgotten_at_open() {
+    let (fake, bench) = (fake().await, Bench::new());
+    let agent = bench.agent(&fake);
+    pair(&agent, &fake).await;
+    drop(agent);
+
+    // The same cloud, written another way: kept.
+    let upper = fake.url.replacen("http://", "HTTP://", 1) + "/";
+    let same = Agent::open(bench.options(Some(&upper), Bench::timing()));
+    assert_eq!(same.status().state, "paired");
+    assert_eq!(same.step().await, Step::Paired { calls: 0 });
+    drop(same);
+
+    // A build for another cloud (here Wysebee Cloud): the link to the fake one is forgotten
+    // at open, with its secret, and the Mac is signed out (DESKTOP-12).
+    let other = Agent::open(bench.options(None, Bench::timing()));
+    assert!(other.state().link.is_none());
+    assert_eq!(other.status().state, "unpaired");
+    assert!(other.status().note.unwrap().contains("another Wysebee Cloud"));
+    assert!(other.state().signed_out);
+    assert_eq!(bench.secrets.get().unwrap(), None);
+    assert_eq!(other.step().await, Step::Idle);
+    // Nothing to forget the next time.
+    drop(other);
+    let again = Agent::open(bench.options(None, Bench::timing()));
+    assert_eq!(again.status().note, None);
 }
